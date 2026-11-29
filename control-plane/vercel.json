@@ -1,6 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
+  "rewrites": [
+    { "source": "/privacy", "destination": "/api/privacy" },
+    { "source": "/privacy-policy", "destination": "/api/privacy" }
+  ],
   "headers": [
     {
       "source": "/api/(.*)",

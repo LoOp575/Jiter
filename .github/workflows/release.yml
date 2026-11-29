@@ -1,0 +1,206 @@
+name: JITER Public Release (Signed APK + Play Store AAB)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify-core:
+    name: Pre-Release Core Verification (Python + C/C++ + Rust + Relay + Control Plane)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Python, C/C++, Rust Math, Relay, and Control Plane suites
+        run: |
+          python3 -m unittest discover -s test-lab/simulations -p "test_*.py" -v
+          make -C engine-native clean test
+          cargo test --manifest-path engine-rust/Cargo.toml
+          cargo test --manifest-path relay/Cargo.toml
+          npm --prefix control-plane test
+
+  build-and-publish:
+    name: Build Signed Release APK & Play Store AAB
+    runs-on: ubuntu-latest
+    needs: [ verify-core ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag & validate signing secrets
+        id: meta
+        env:
+          KEYSTORE_B64: ${{ secrets.JITER_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.JITER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.JITER_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.JITER_KEY_PASSWORD }}
+          APP_KEY: ${{ secrets.JITER_CONTROL_PLANE_APP_KEY }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          MISSING=0
+          for VAR in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!VAR}" ]; then
+              echo "::error::Missing required GitHub Secret for release signing (see docs/PUBLISH_GUIDE.md): JITER_${VAR}"
+              MISSING=1
+            fi
+          done
+          if [ "${MISSING}" -ne 0 ]; then
+            echo "Please add JITER_KEYSTORE_BASE64, JITER_KEYSTORE_PASSWORD, JITER_KEY_ALIAS, JITER_KEY_PASSWORD in GitHub Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          if [ -z "${APP_KEY}" ]; then
+            echo "::warning::JITER_CONTROL_PLANE_APP_KEY secret is empty. If Vercel JITER_APP_KEY is enabled, add JITER_CONTROL_PLANE_APP_KEY secret before releasing."
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Ensure Android NDK and CMake 3.22.1 are available
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "${ANDROID_HOME}/ndk" ] || [ -z "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null)" ]; then
+            yes | "${SDK_MANAGER}" --install "ndk;27.2.12479018"
+          fi
+          if [ ! -d "${ANDROID_HOME}/cmake/3.22.1" ]; then
+            yes | "${SDK_MANAGER}" --install "cmake;3.22.1"
+          fi
+          NDK_PATH="$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Cross-compile Rust Mathematical & AEAD Engine (arm64-v8a, x86_64)
+        run: ./scripts/build-rust-android.sh arm64-v8a,x86_64
+
+      - name: Decode release keystore to runner temp storage
+        env:
+          JITER_KEYSTORE_BASE64: ${{ secrets.JITER_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "${JITER_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/jiter-release.jks"
+          chmod 600 "${RUNNER_TEMP}/jiter-release.jks"
+          echo "JITER_KEYSTORE_PATH=${RUNNER_TEMP}/jiter-release.jks" >> "${GITHUB_ENV}"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run Android Unit Tests & Build Signed Release APK + AAB
+        working-directory: android
+        env:
+          JITER_KEYSTORE_PASSWORD: ${{ secrets.JITER_KEYSTORE_PASSWORD }}
+          JITER_KEY_ALIAS: ${{ secrets.JITER_KEY_ALIAS }}
+          JITER_KEY_PASSWORD: ${{ secrets.JITER_KEY_PASSWORD }}
+          JITER_CONTROL_PLANE_APP_KEY: ${{ secrets.JITER_CONTROL_PLANE_APP_KEY }}
+          JITER_CONTROL_PLANE_URL: ${{ secrets.JITER_CONTROL_PLANE_URL }}
+        run: |
+          gradle testDebugUnitTest assembleRelease bundleRelease --stacktrace
+
+      - name: Verify APK signature, native libs, and build SHA-256 checksums
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p release-dist
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          AAB_SRC="android/app/build/outputs/bundle/release/app-release.aab"
+
+          if [ ! -f "${APK_SRC}" ] || [ ! -f "${AAB_SRC}" ]; then
+            echo "::error::Expected signed app-release.apk and app-release.aab were not generated."
+            exit 1
+          fi
+
+          APKSIGNER="$(ls -d "${ANDROID_HOME}/build-tools/"*/apksigner | sort -V | tail -n 1)"
+          "${APKSIGNER}" verify --verbose --print-certs "${APK_SRC}"
+
+          unzip -l "${APK_SRC}" | grep "lib/arm64-v8a/libjiter_native.so"
+          unzip -l "${APK_SRC}" | grep "lib/x86_64/libjiter_native.so"
+          unzip -l "${AAB_SRC}" | grep "base/lib/arm64-v8a/libjiter_native.so"
+
+          cp "${APK_SRC}" "release-dist/JITER-${TAG}-arm64-x86_64.apk"
+          cp "${AAB_SRC}" "release-dist/JITER-${TAG}.aab"
+          (cd release-dist && sha256sum "JITER-${TAG}-arm64-x86_64.apk" "JITER-${TAG}.aab" > SHA256SUMS.txt)
+          ls -lh release-dist/
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Shred temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/jiter-release.jks"
+
+      - name: Upload Signed APK & Play Store AAB Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jiter-release-${{ steps.meta.outputs.tag }}
+          path: release-dist/*
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          ## JITER ${TAG} — Smart Hybrid Adaptive Network Stabilizer
+
+          ### Highlights
+          - **Smart Hybrid Routing (Mode B Local Shaper + Mode A Full AEAD Relay):** Probes Direct Native ISP and 2-hop Encrypted Relay (\`Leg 1 + Leg 2\`) in parallel at startup and commits the faster route automatically.
+          - **Live Anti-Flap Hot-Switching:** Keeps Relay in warm standby while on Local Shaper and switches automatically during sustained ISP degradation, protected by recent-window loss filtering, asymmetric hysteresis, and active \`Game\` GREEN / \`Download\` locks.
+          - **Native Polyglot Engine (\`libjiter_native.so\`):** C11 IPv4 parser + C++17 3-tier priority scheduler + Rust ARM64 NEON ChaCha20-Poly1305 AEAD + Rust \`smoltcp\` local TCP shaper.
+          - **Zero-Log Privacy:** RAM-only session state on both device and edge relay. Privacy Policy: https://jiter-control-plane-two.vercel.app/privacy
+
+          ### Downloads
+          - **Direct Android Install:** \`JITER-${TAG}-arm64-x86_64.apk\` (Android 10+ / arm64-v8a & x86_64, R8 minified & signed)
+          - **Google Play Store Upload:** \`JITER-${TAG}.aab\` (Signed Android App Bundle)
+          - Verify integrity with \`SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "release-dist/JITER-${TAG}-arm64-x86_64.apk" \
+              "release-dist/JITER-${TAG}.aab" \
+              "release-dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "release-dist/JITER-${TAG}-arm64-x86_64.apk" \
+              "release-dist/JITER-${TAG}.aab" \
+              "release-dist/SHA256SUMS.txt" \
+              --title "JITER ${TAG}" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md" \
+              ${PRERELEASE_FLAG}
+          fi
