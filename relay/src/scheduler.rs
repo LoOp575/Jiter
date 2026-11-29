@@ -73,6 +73,14 @@ impl DownstreamScheduler {
         self.bg_pacer_ratio
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.q_game.is_empty() || !self.q_streaming.is_empty() || !self.q_background.is_empty()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.q_game.len() + self.q_streaming.len() + self.q_background.len()
+    }
+
     pub fn enqueue(&mut self, tier: TrafficTier, payload: Vec<u8>, now_ms: i64) -> bool {
         let pkt = QueuedPacket {
             tier,
@@ -139,7 +147,24 @@ impl DownstreamScheduler {
         }
 
         // 3. Anti-Bufferbloat token-bucket paced BACKGROUND queue
+        // Drop stale background packets (> 250 ms sojourn) when backlog builds so bulk transfers
+        // never create multi-second bufferbloat; bypass token cap when pacer is wide open (>= 0.99).
+        while self.q_background.len() > 1 {
+            if let Some(front) = self.q_background.front() {
+                if now_ms.saturating_sub(front.enqueued_ms) > 250 {
+                    self.q_background.pop_front();
+                    self.stats.dropped_queue_full += 1;
+                    continue;
+                }
+            }
+            break;
+        }
         if let Some(front) = self.q_background.front() {
+            if self.bg_pacer_ratio >= 0.99 {
+                let pkt = self.q_background.pop_front();
+                self.stats.dequeued_background += 1;
+                return pkt;
+            }
             let cost = front.payload.len().max(64) as f64;
             if self.bg_tokens_bytes >= cost {
                 self.bg_tokens_bytes -= cost;

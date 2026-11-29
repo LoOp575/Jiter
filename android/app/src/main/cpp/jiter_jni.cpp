@@ -18,8 +18,8 @@ constexpr jint kCapCppMemoryScheduler = 1 << 1;
 constexpr jint kCapRustMathEngine = 1 << 2;
 
 struct NativeSessionContext {
-    jiter::PacketPool pool{256};
-    jiter::TrafficScheduler scheduler{pool, 64, 64, 48};
+    jiter::PacketPool pool{1024};
+    jiter::TrafficScheduler scheduler{pool, 128, 384, 256};
 #if JITER_HAS_RUST_MATH
     JiterEngineHandle* rust_engine = nullptr;
 #endif

@@ -11,8 +11,8 @@ android {
         applicationId = "com.jiter.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.7.3-stage6-stable"
+        versionCode = 9
+        versionName = "0.7.4-stage6-relay-perf"
 
         val defaultControlUrl = (project.findProperty("jiterControlPlaneUrl") as String?)
             ?.trim()

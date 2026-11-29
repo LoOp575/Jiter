@@ -88,6 +88,10 @@ class JiterVpnService : VpnService() {
     private var sessionJob: Job? = null
     @Volatile
     private var tunPumpThread: Thread? = null
+    @Volatile
+    private var relayTxThread: Thread? = null
+    private val relayTxWakeLock = Object()
+    private var relayTxPending: Boolean = false
 
     private val relayReconnectNeeded = AtomicBoolean(false)
     private val baselineResetRequested = AtomicBoolean(false)
@@ -135,7 +139,10 @@ class JiterVpnService : VpnService() {
         uidFlowClassifier = UidFlowClassifier(this)
         trafficAutoProfileDetector = TrafficAutoProfileDetector()
         relayClient = RelayTunnelClient(
-            onDownlinkPacket = { payload -> writeDownlinkPacketToTun(payload, payload.size) },
+            onDownlinkPacket = { payload ->
+                recordRelayDownlinkActivity(payload, payload.size)
+                writeDownlinkPacketToTun(payload, payload.size)
+            },
         )
         localShaper = LocalTrafficShaper(
             protectDatagram = { sock -> protect(sock) },
@@ -486,6 +493,24 @@ class JiterVpnService : VpnService() {
 
     private fun startTunDataPlaneThread(pfd: ParcelFileDescriptor) {
         stopTunDataPlaneThread()
+        if (!localShaperActive) {
+            synchronized(relayTxWakeLock) {
+                relayTxPending = false
+            }
+            val txThread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                } catch (_: Throwable) {
+                    // Best-effort OS priority boost
+                }
+                runRelayTxLoop()
+            }, "jiter-relay-tx").apply {
+                isDaemon = true
+                priority = (Thread.MAX_PRIORITY - 1).coerceIn(Thread.NORM_PRIORITY, Thread.MAX_PRIORITY)
+                start()
+            }
+            relayTxThread = txThread
+        }
         val thread = Thread({
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
@@ -502,6 +527,21 @@ class JiterVpnService : VpnService() {
     }
 
     private fun stopTunDataPlaneThread() {
+        val txThread = relayTxThread
+        relayTxThread = null
+        if (txThread != null) {
+            synchronized(relayTxWakeLock) {
+                relayTxPending = false
+                relayTxWakeLock.notifyAll()
+            }
+            txThread.interrupt()
+            try {
+                txThread.join(500L)
+            } catch (_: InterruptedException) {
+                // Ignore interrupt during teardown
+            }
+        }
+
         val thread = tunPumpThread ?: return
         tunPumpThread = null
         thread.interrupt()
@@ -539,13 +579,13 @@ class JiterVpnService : VpnService() {
 
             when (mode) {
                 ActiveTunMode.FULL_AEAD_RELAY -> {
+                    // IPv4-only full tunnel (matches IPv4 relay + jiter0 gateway).
+                    // Deliberately omits `::/0` so dual-stack apps never hit a 150-250 ms
+                    // Happy Eyeballs IPv6 blackhole timeout before falling back to IPv4.
                     builder
                         .addRoute("0.0.0.0", 0)
                         .addDnsServer("1.1.1.1")
                         .addDnsServer("8.8.8.8")
-                        // IPv6 leak shield: prevents unencrypted IPv6 DNS/traffic bypassing IPv4 tunnel
-                        .addAddress("fd77:0:0:1::2", 128)
-                        .addRoute("::", 0)
                 }
                 ActiveTunMode.LOCAL_SHAPER -> {
                     // Captures all IPv4 app traffic for local 3-tier priority shaping & TCP BG pacing
@@ -587,6 +627,10 @@ class JiterVpnService : VpnService() {
                     if (!isRunning) break
                     continue
                 }
+                // Fast drop for non-IPv4 packets (e.g. stray IPv6 neighbor discovery)
+                if (readLen < 20 || ((rxBuf[0].toInt() ushr 4) and 0x0F) != 4) {
+                    continue
+                }
                 val nowMs = SystemClock.elapsedRealtime()
                 val flowClass = uidFlowClassifier.classifyFlow(rxBuf, readLen, nowMs)
 
@@ -595,32 +639,124 @@ class JiterVpnService : VpnService() {
                 // keep VIP queue priority without false-triggering GAME mode!
                 recordPacketActivity(rxBuf, readLen, flowClass, nowMs)
 
-                synchronized(engineLock) {
-                    val adapter = engineAdapter ?: return@synchronized
-                    adapter.enqueueTunPacket(rxBuf, readLen, nowMs, tierOverride = flowClass.qosTier)
-                    while (adapter.dequeueScheduledPacket(nowMs, txBuf, outTierAndLen)) {
-                        val tier = outTierAndLen[0]
-                        val pktLen = outTierAndLen[1]
-                        if (pktLen > 0) {
-                            localTunTxCount.incrementAndGet()
-                            if (localShaperActive) {
-                                localShaper.submitScheduledPacket(txBuf, pktLen, tier)
-                            } else if (relayClient.isConnected) {
-                                relayClient.sendDataPacket(
-                                    trafficTier = tier,
-                                    rawIpv4 = txBuf,
-                                    length = pktLen,
-                                    fecMode = currentFecMode,
-                                    bgPacerRatio = currentBgPacerRatio,
-                                )
+                if (localShaperActive) {
+                    synchronized(engineLock) {
+                        engineAdapter?.enqueueTunPacket(rxBuf, readLen, nowMs, tierOverride = flowClass.qosTier)
+                    }
+                    while (isRunning) {
+                        var hasPacket = false
+                        var tier = 0
+                        var pktLen = 0
+                        synchronized(engineLock) {
+                            val adapter = engineAdapter
+                            if (adapter != null && adapter.dequeueScheduledPacket(nowMs, txBuf, outTierAndLen)) {
+                                tier = outTierAndLen[0]
+                                pktLen = outTierAndLen[1]
+                                hasPacket = pktLen > 0
                             }
                         }
+                        if (!hasPacket) break
+                        localTunTxCount.incrementAndGet()
+                        localShaper.submitScheduledPacket(txBuf, pktLen, tier)
+                    }
+                } else {
+                    // Mode A decoupled pipeline: enqueue under engineLock (< 2 us) and wake
+                    // dedicated `jiter-relay-tx` thread so AEAD crypto + UDP send never block
+                    // TUN reads and paced background packets never stall behind inStream.read().
+                    synchronized(engineLock) {
+                        engineAdapter?.enqueueTunPacket(rxBuf, readLen, nowMs, tierOverride = flowClass.qosTier)
+                    }
+                    synchronized(relayTxWakeLock) {
+                        relayTxPending = true
+                        relayTxWakeLock.notify()
                     }
                 }
             }
         } catch (_: Exception) {
             // Normal exit when tunInterface is closed on STOP
         }
+    }
+
+    /**
+     * Dedicated Mode A Relay TX thread (`jiter-relay-tx`):
+     * Drains C++ 3-tier `TrafficScheduler`, performs ChaCha20-Poly1305 AEAD encryption and
+     * protected UDP transmission OUTSIDE `engineLock`, and wakes every 1 ms whenever background
+     * pacing is active so deferred `q_bg_` packets drain smoothly without stalling.
+     */
+    private fun runRelayTxLoop() {
+        val txBuf = ByteArray(2048)
+        val outTierAndLen = IntArray(2)
+        try {
+            while (isRunning && !localShaperActive && !Thread.currentThread().isInterrupted) {
+                while (isRunning && !localShaperActive) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    var hasPacket = false
+                    var tier = 0
+                    var pktLen = 0
+                    synchronized(engineLock) {
+                        val adapter = engineAdapter
+                        if (adapter != null && adapter.dequeueScheduledPacket(nowMs, txBuf, outTierAndLen)) {
+                            tier = outTierAndLen[0]
+                            pktLen = outTierAndLen[1]
+                            hasPacket = pktLen > 0
+                        }
+                    }
+                    if (!hasPacket) break
+                    localTunTxCount.incrementAndGet()
+                    if (relayClient.isConnected) {
+                        relayClient.sendDataPacket(
+                            trafficTier = tier,
+                            rawIpv4 = txBuf,
+                            length = pktLen,
+                            fecMode = currentFecMode,
+                            bgPacerRatio = currentBgPacerRatio,
+                        )
+                    }
+                }
+                if (!isRunning || localShaperActive) break
+                synchronized(relayTxWakeLock) {
+                    if (relayTxPending) {
+                        relayTxPending = false
+                    } else {
+                        val waitMs = if (currentBgPacerRatio < 0.99) 1L else 20L
+                        relayTxWakeLock.wait(waitMs)
+                        relayTxPending = false
+                    }
+                }
+            }
+        } catch (_: InterruptedException) {
+            // Normal exit on STOP
+        } catch (_: Exception) {
+            // Normal exit on teardown
+        }
+    }
+
+    private fun recordRelayDownlinkActivity(payload: ByteArray, length: Int) {
+        if (length < 20 || length > payload.size) return
+        val version = (payload[0].toInt() ushr 4) and 0x0F
+        val ihl = (payload[0].toInt() and 0x0F) * 4
+        if (version != 4 || ihl < 20 || ihl > length) return
+        val proto = payload[9].toInt() and 0xFF
+        val srcPort = if ((proto == 6 || proto == 17) && ihl + 2 <= length) {
+            ((payload[ihl].toInt() and 0xFF) shl 8) or (payload[ihl + 1].toInt() and 0xFF)
+        } else {
+            0
+        }
+        val isUdp = proto == 17
+        val tier = when {
+            proto == 1 -> RelayProtocol.TIER_GAME
+            isUdp && (srcPort == 53 || length <= 320) -> RelayProtocol.TIER_GAME
+            isUdp -> RelayProtocol.TIER_STREAMING
+            proto == 6 && length <= 96 -> RelayProtocol.TIER_GAME
+            proto == 6 && (srcPort == 443 || srcPort == 80) -> RelayProtocol.TIER_STREAMING
+            else -> RelayProtocol.TIER_BACKGROUND
+        }
+        trafficAutoProfileDetector.recordDownlinkBytes(
+            tier = tier,
+            byteLength = length,
+            isUdp = isUdp,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
     }
 
     private fun recordPacketActivity(

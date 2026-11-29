@@ -1626,4 +1626,97 @@ class JiterEngineTest {
         assertEquals(TrafficProfile.SAFE_BALANCED, assessed.profile)
         assertFalse(assessed.detectedFromPackets)
     }
+
+    @Test
+    fun stage64ReusableSessionCipherBurstAndTamperRecovery() {
+        val pskKey = RelayCrypto.derivePskKey("jiter-stage64-burst-test")
+        val ecdhShared = ByteArray(32) { (it + 7).toByte() }
+        val cNonce = ByteArray(16) { 0x1A }
+        val sNonce = ByteArray(16) { 0x2B }
+        val sid = 0x7711_2233
+        val keys = RelayCrypto.deriveSessionKeys(ecdhShared, pskKey, cNonce, sNonce, sid)
+        val client = SessionCipher.forClient(keys)
+        val server = SessionCipher.forServer(keys)
+
+        // Burst 250 consecutive packets reusing cached JCA Cipher instances on both directions
+        for (seq in 1..250) {
+            val payload = ByteArray(1200) { idx -> ((seq + idx) and 0xFF).toByte() }
+            val aad = WireHeader(
+                msgType = RelayProtocol.MSG_DATA_PLAIN,
+                trafficTier = RelayProtocol.TIER_STREAMING,
+                flags = RelayProtocol.FLAG_ENCRYPTED,
+                sessionId = sid,
+                sequence = seq,
+                payloadLen = payload.size + RelayCrypto.AEAD_TAG_BYTES,
+                pacerQ8 = 255,
+                fecMode = 0,
+            ).pack()
+            val ct = client.encrypt(sid, seq, aad, payload)
+            assertNotNull("encrypt seq=$seq", ct)
+            val pt = server.decryptAndCheckReplay(sid, seq, aad, ct!!)
+            assertNotNull("decrypt seq=$seq", pt)
+            assertArrayEquals(payload, pt)
+        }
+
+        // Tampered AAD on seq=251 must fail, then legitimate packet for seq=251 must still succeed
+        val payload251 = "JITER_RECOVER_AFTER_BAD_TAG".toByteArray(Charsets.UTF_8)
+        val goodAad = WireHeader(
+            msgType = RelayProtocol.MSG_DATA_PLAIN,
+            trafficTier = RelayProtocol.TIER_GAME,
+            flags = RelayProtocol.FLAG_ENCRYPTED,
+            sessionId = sid,
+            sequence = 251,
+            payloadLen = payload251.size + RelayCrypto.AEAD_TAG_BYTES,
+            pacerQ8 = 255,
+            fecMode = 0,
+        ).pack()
+        val ct251 = client.encrypt(sid, 251, goodAad, payload251)!!
+        val badAad = goodAad.copyOf().apply { this[14] = (this[14].toInt() xor 0xFF).toByte() }
+        assertNull(server.decryptAndCheckReplay(sid, 251, badAad, ct251))
+        val recovered = server.decryptAndCheckReplay(sid, 251, goodAad, ct251)
+        assertNotNull(recovered)
+        assertArrayEquals(payload251, recovered)
+        // Replay of seq=251 must now be rejected
+        assertNull(server.decryptAndCheckReplay(sid, 251, goodAad, ct251))
+    }
+
+    @Test
+    fun stage64FecSkipsTcpAckAndDnsWhileKeepingGameUdp() {
+        // IPv4 TCP ACK (52 bytes) -> NOT FEC eligible
+        val tcpAck = ByteArray(52).apply {
+            this[0] = 0x45
+            this[2] = 0
+            this[3] = 52
+            this[9] = 6 // TCP
+            this[20] = 0xC3.toByte(); this[21] = 0x50 // src 50000
+            this[22] = 0x01; this[23] = 0xBB.toByte() // dst 443
+        }
+        assertFalse(RelayTunnelClient.isFecEligibleGamePacket(tcpAck, tcpAck.size))
+
+        // IPv4 DNS query (UDP/53) -> NOT FEC eligible
+        val dnsQuery = ByteArray(64).apply {
+            this[0] = 0x45
+            this[2] = 0
+            this[3] = 64
+            this[9] = 17 // UDP
+            this[20] = 0xD4.toByte(); this[21] = 0x31
+            this[22] = 0; this[23] = 53
+        }
+        assertFalse(RelayTunnelClient.isFecEligibleGamePacket(dnsQuery, dnsQuery.size))
+
+        // Real IPv4 UDP game packet (e.g. MLBB UDP/5000) -> FEC eligible
+        val gameUdp = ByteArray(96).apply {
+            this[0] = 0x45
+            this[2] = 0
+            this[3] = 96
+            this[9] = 17 // UDP
+            this[20] = 0x9C.toByte(); this[21] = 0x40
+            this[22] = 0x13; this[23] = 0x88.toByte() // dst 5000
+        }
+        assertTrue(RelayTunnelClient.isFecEligibleGamePacket(gameUdp, gameUdp.size))
+
+        // Synthetic non-IPv4 test payload -> FEC eligible
+        val raw = "ENCRYPTED_GAME_FRAME_0".toByteArray(Charsets.UTF_8)
+        assertTrue(RelayTunnelClient.isFecEligibleGamePacket(raw, raw.size))
+    }
 }

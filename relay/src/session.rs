@@ -15,6 +15,7 @@ use jiter_math::scoring::TrafficProfile;
 use crate::crypto::SessionCipher;
 use crate::protocol::{pacer_q8_to_ratio, pacer_ratio_to_q8, TrafficTier};
 use crate::scheduler::DownstreamScheduler;
+use crate::tun::is_ipv4_tcp_or_dns;
 
 pub fn fec_mode_from_u8(raw: u8) -> FecMode {
     match raw {
@@ -41,6 +42,7 @@ pub struct RelaySession {
     pub profile: TrafficProfile,
     pub fec_mode: FecMode,
     pub link_hint_mbps: f64,
+    last_pacer_q8: u8,
     pub tx_sequence: u32,
     pub highest_rx_seq: Option<u32>,
     pub rx_received_count: u64,
@@ -54,7 +56,7 @@ pub struct RelaySession {
 
 impl RelaySession {
     pub fn new(session_id: u32, peer_addr: SocketAddr, now_ms: i64, max_link_mbps: f64) -> Self {
-        let mut downstream = DownstreamScheduler::new(128, 128, 64);
+        let mut downstream = DownstreamScheduler::new(256, 512, 256);
         downstream.configure_pacer(1.0, max_link_mbps);
         Self {
             session_id,
@@ -63,6 +65,7 @@ impl RelaySession {
             profile: TrafficProfile::SafeBalanced,
             fec_mode: FecMode::Off,
             link_hint_mbps: max_link_mbps,
+            last_pacer_q8: 255,
             tx_sequence: 1,
             highest_rx_seq: None,
             rx_received_count: 0,
@@ -127,13 +130,18 @@ impl RelaySession {
         link_mbps_opt: Option<f64>,
     ) {
         self.profile = profile;
+        let mut link_changed = false;
         if let Some(mbps) = link_mbps_opt {
-            if mbps.is_finite() && mbps > 0.2 {
+            if mbps.is_finite() && mbps > 0.2 && (mbps - self.link_hint_mbps).abs() > 0.05 {
                 self.link_hint_mbps = mbps;
+                link_changed = true;
             }
         }
-        let ratio = pacer_q8_to_ratio(pacer_q8).clamp(0.15, 1.0);
-        self.downstream.configure_pacer(ratio, self.link_hint_mbps);
+        if link_changed || pacer_q8 != self.last_pacer_q8 {
+            self.last_pacer_q8 = pacer_q8;
+            let ratio = pacer_q8_to_ratio(pacer_q8).clamp(0.15, 1.0);
+            self.downstream.configure_pacer(ratio, self.link_hint_mbps);
+        }
 
         if fec_mode != self.fec_mode {
             self.fec_mode = fec_mode;
@@ -162,7 +170,7 @@ impl RelaySession {
     }
 
     pub fn encode_downlink_fec(&mut self, tier: TrafficTier, payload: &[u8]) -> Option<Vec<FecFrame>> {
-        if tier != TrafficTier::Game {
+        if tier != TrafficTier::Game || is_ipv4_tcp_or_dns(payload) {
             return None;
         }
         let enc = self.downlink_fec_encoder.as_mut()?;
@@ -234,6 +242,10 @@ impl SessionTable {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut RelaySession> {
         self.sessions.values_mut()
+    }
+
+    pub fn has_any_pending_downstream(&self) -> bool {
+        self.sessions.values().any(|s| s.downstream.has_pending())
     }
 
     pub fn evict_expired(&mut self, now_ms: i64) -> Vec<u32> {

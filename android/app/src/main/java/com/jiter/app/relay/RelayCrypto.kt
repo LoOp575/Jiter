@@ -268,6 +268,9 @@ class ReplayWindow {
 
 /**
  * Directional RFC 8439 ChaCha20-Poly1305 AEAD session cipher with Anti-Replay Window.
+ *
+ * Reuses one JCA `Cipher` instance and 12-byte nonce buffer per direction under `txLock` / `rxLock`
+ * to eliminate per-packet provider lookup & native EVP allocation overhead under high throughput.
  */
 class SessionCipher private constructor(
     txKeyBytes: ByteArray,
@@ -279,6 +282,10 @@ class SessionCipher private constructor(
     private val rxKeySpec = SecretKeySpec(rxKeyBytes, "ChaCha20")
     private val txLock = Any()
     private val rxLock = Any()
+    private val txNonce = ByteArray(12)
+    private val rxNonce = ByteArray(12)
+    private var txCipher: Cipher? = null
+    private var rxCipher: Cipher? = null
     private val replayWindow = ReplayWindow()
 
     fun encrypt(
@@ -288,13 +295,26 @@ class SessionCipher private constructor(
         plaintext: ByteArray,
         plainLen: Int = plaintext.size,
     ): ByteArray? = synchronized(txLock) {
+        fillNonce(txNonce, txIv, sessionId, sequence)
+        val cached = txCipher
+        if (cached != null) {
+            try {
+                cached.init(Cipher.ENCRYPT_MODE, txKeySpec, IvParameterSpec(txNonce))
+                cached.updateAAD(aadHeader)
+                return@synchronized cached.doFinal(plaintext, 0, plainLen)
+            } catch (_: Exception) {
+                txCipher = null
+            }
+        }
         try {
-            val nonce = buildNonce(txIv, sessionId, sequence)
-            val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-            cipher.init(Cipher.ENCRYPT_MODE, txKeySpec, IvParameterSpec(nonce))
-            cipher.updateAAD(aadHeader)
-            cipher.doFinal(plaintext, 0, plainLen)
+            val fresh = Cipher.getInstance("ChaCha20-Poly1305")
+            fresh.init(Cipher.ENCRYPT_MODE, txKeySpec, IvParameterSpec(txNonce))
+            fresh.updateAAD(aadHeader)
+            val out = fresh.doFinal(plaintext, 0, plainLen)
+            txCipher = fresh
+            out
         } catch (_: Exception) {
+            txCipher = null
             null
         }
     }
@@ -309,26 +329,44 @@ class SessionCipher private constructor(
     ): ByteArray? = synchronized(rxLock) {
         if (length < RelayCrypto.AEAD_TAG_BYTES) return null
         if (!replayWindow.wouldAccept(sequence)) return null
+        fillNonce(rxNonce, rxIv, sessionId, sequence)
+        val cached = rxCipher
+        if (cached != null) {
+            try {
+                cached.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
+                cached.updateAAD(aadHeader)
+                val plain = cached.doFinal(ciphertext, offset, length)
+                // Update replay window strictly AFTER Poly1305 authentication succeeds
+                replayWindow.markAccepted(sequence)
+                return@synchronized plain
+            } catch (_: java.security.InvalidAlgorithmParameterException) {
+                // Re-init with an identical nonce (e.g. unit test retry) requires a fresh Cipher
+                rxCipher = null
+            } catch (_: Exception) {
+                // Tampered tag or cipher error: clear cached instance and reject without advancing replay window
+                rxCipher = null
+                return@synchronized null
+            }
+        }
         try {
-            val nonce = buildNonce(rxIv, sessionId, sequence)
-            val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-            cipher.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(nonce))
-            cipher.updateAAD(aadHeader)
-            val plain = cipher.doFinal(ciphertext, offset, length)
+            val fresh = Cipher.getInstance("ChaCha20-Poly1305")
+            fresh.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
+            fresh.updateAAD(aadHeader)
+            val plain = fresh.doFinal(ciphertext, offset, length)
             // Update replay window strictly AFTER Poly1305 authentication succeeds
             replayWindow.markAccepted(sequence)
+            rxCipher = fresh
             plain
         } catch (_: Exception) {
+            rxCipher = null
             null
         }
     }
 
-    private fun buildNonce(iv: ByteArray, sessionId: Int, sequence: Int): ByteArray {
-        val nonce = ByteArray(12)
-        System.arraycopy(iv, 0, nonce, 0, 4)
-        RelayProtocol.putU32(nonce, 4, sessionId)
-        RelayProtocol.putU32(nonce, 8, sequence)
-        return nonce
+    private fun fillNonce(out: ByteArray, iv: ByteArray, sessionId: Int, sequence: Int) {
+        System.arraycopy(iv, 0, out, 0, 4)
+        RelayProtocol.putU32(out, 4, sessionId)
+        RelayProtocol.putU32(out, 8, sequence)
     }
 
     companion object {
