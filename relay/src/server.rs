@@ -5,12 +5,11 @@
 //!   - Downstream 3-Tier Strict Priority Queue + Anti-Bufferbloat Pacer + GF(2) XOR FEC
 
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-#[cfg(not(unix))]
-use std::time::Duration;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 fn tune_udp_socket_buffers(sock: &UdpSocket) {
@@ -45,8 +44,8 @@ use crate::protocol::{
     EncryptedHelloAckPayload, EncryptedHelloReqPayload, HelloAckPayload, HelloReqPayload, MsgType,
     PolicySyncPayload, ProbeReqPayload, ProbeRespPayload, TrafficTier, WireHeader, FLAG_ENCRYPTED,
     FLAG_FEC_PARITY, FLAG_GOODBYE, MAX_PAYLOAD_BYTES, RELAY_CAP_AEAD_CHACHA20,
-    RELAY_CAP_FORWARD_UDP, RELAY_CAP_PACER_3TIER, RELAY_CAP_TUN_NAT, RELAY_CAP_XOR_FEC,
-    WIRE_HEADER_BYTES, WIRE_VERSION,
+    RELAY_CAP_EGRESS_PROBE, RELAY_CAP_FORWARD_UDP, RELAY_CAP_PACER_3TIER, RELAY_CAP_TUN_NAT,
+    RELAY_CAP_XOR_FEC, WIRE_HEADER_BYTES, WIRE_VERSION,
 };
 use crate::session::{fec_mode_from_u8, fec_mode_to_u8, SessionTable};
 use crate::tun::{parse_ipv4_summary, LinuxTunDevice, TunIpPool};
@@ -72,6 +71,11 @@ pub struct RelayConfig {
     pub session_timeout_secs: u64,
     pub default_link_mbps: f64,
     pub mtu: u16,
+    /// Stage 6.6 (Patch 5): Optional TCP endpoint probed periodically from the Relay VPS to
+    /// measure the second-leg egress RTT (`VPS -> internet`), reported in `PROBE_RESP`.
+    pub egress_probe_target: Option<SocketAddr>,
+    /// Interval between second-leg egress probes in milliseconds (default 5000 ms).
+    pub egress_probe_interval_ms: u64,
 }
 
 impl Default for RelayConfig {
@@ -85,6 +89,8 @@ impl Default for RelayConfig {
             session_timeout_secs: 60,
             default_link_mbps: 50.0,
             mtu: 1280,
+            egress_probe_target: Some("1.1.1.1:443".parse().expect("valid default egress probe")),
+            egress_probe_interval_ms: 5_000,
         }
     }
 }
@@ -182,8 +188,50 @@ pub struct RelayServer {
     last_forward_session_id: Option<u32>,
     counters: Arc<RelayCounters>,
     stop_flag: Arc<AtomicBool>,
+    egress_rtt_us: Arc<AtomicU32>,
     started_at: Instant,
     last_evict_ms: i64,
+}
+
+impl Drop for RelayServer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_egress_probe_thread(
+    target: SocketAddr,
+    interval_ms: u64,
+    egress_rtt_us: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let clamped_interval_ms = interval_ms.clamp(200, 60_000);
+    let _ = thread::Builder::new()
+        .name("jiter-egress-probe".to_string())
+        .spawn(move || {
+            let mut smoothed_us: u64 = 0;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                if TcpStream::connect_timeout(&target, Duration::from_millis(500)).is_ok() {
+                    let measured = (start.elapsed().as_micros() as u64).clamp(1, 30_000_000);
+                    // Light EWMA (alpha = 1/4) to smooth single TCP SYN jitter while tracking
+                    // genuine second-leg routing shifts within 2-3 cycles.
+                    smoothed_us = if smoothed_us == 0 {
+                        measured
+                    } else {
+                        ((smoothed_us * 3) + measured) / 4
+                    };
+                    egress_rtt_us.store(smoothed_us.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+                }
+
+                let mut waited_ms = 0u64;
+                while waited_ms < clamped_interval_ms && !stop_flag.load(Ordering::Relaxed) {
+                    let step = (clamped_interval_ms - waited_ms).min(100);
+                    thread::sleep(Duration::from_millis(step));
+                    waited_ms += step;
+                }
+            }
+        });
 }
 
 impl RelayServer {
@@ -242,6 +290,17 @@ impl RelayServer {
             config.default_link_mbps,
         );
 
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let egress_rtt_us = Arc::new(AtomicU32::new(0));
+        if let Some(target) = config.egress_probe_target {
+            spawn_egress_probe_thread(
+                target,
+                config.egress_probe_interval_ms,
+                Arc::clone(&egress_rtt_us),
+                Arc::clone(&stop_flag),
+            );
+        }
+
         Ok(Self {
             config,
             psk_key,
@@ -252,7 +311,8 @@ impl RelayServer {
             sessions,
             last_forward_session_id: None,
             counters: Arc::new(RelayCounters::default()),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_flag,
+            egress_rtt_us,
             started_at: Instant::now(),
             last_evict_ms: 0,
         })
@@ -282,6 +342,9 @@ impl RelayServer {
         let mut caps = RELAY_CAP_XOR_FEC | RELAY_CAP_PACER_3TIER;
         if self.psk_key.is_some() {
             caps |= RELAY_CAP_AEAD_CHACHA20;
+        }
+        if self.config.egress_probe_target.is_some() {
+            caps |= RELAY_CAP_EGRESS_PROBE;
         }
         match self.config.mode {
             RelayMode::Forward(_) => caps |= RELAY_CAP_FORWARD_UDP,
@@ -600,8 +663,9 @@ impl RelayServer {
                     relay_fec_recovered: sess.fec_recovered_total(),
                     relay_pacer_q8: sess.pacer_q8() as u16,
                     relay_fec_mode: fec_mode_to_u8(sess.fec_mode) as u16,
+                    egress_rtt_us: self.egress_rtt_us.load(Ordering::Relaxed),
                 }
-                .pack();
+                .pack_extended();
 
                 let resp_hdr = WireHeader {
                     version: WIRE_VERSION,

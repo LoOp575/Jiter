@@ -22,9 +22,12 @@ import com.jiter.app.context.AutoProfileAssessment
 import com.jiter.app.context.DetectedContext
 import com.jiter.app.context.TrafficAutoProfileDetector
 import com.jiter.app.context.UidFlowClassifier
+import com.jiter.app.engine.BitwiseEwmaEstimator
 import com.jiter.app.engine.FecMode
+import com.jiter.app.engine.HybridRouteArbiter
 import com.jiter.app.engine.QualityState
 import com.jiter.app.engine.RouteChoice
+import com.jiter.app.engine.RouteMetrics
 import com.jiter.app.engine.SessionSnapshot
 import com.jiter.app.engine.SessionState
 import com.jiter.app.engine.TrafficProfile
@@ -40,7 +43,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -98,6 +103,7 @@ class JiterVpnService : VpnService() {
     private val localTunTxCount = AtomicLong(0L)
     private val rttHistoryLock = Any()
     private val rttHistoryWindow = ArrayDeque<Double>(64)
+    private val hybridArbiter = HybridRouteArbiter()
 
     @Volatile
     private var isRunning: Boolean = false
@@ -107,6 +113,9 @@ class JiterVpnService : VpnService() {
 
     @Volatile
     private var localShaperActive: Boolean = false
+
+    @Volatile
+    private var relayStandbyEnabled: Boolean = false
 
     @Volatile
     private var controlPlaneActive: Boolean = false
@@ -149,25 +158,35 @@ class JiterVpnService : VpnService() {
         trafficAutoProfileDetector = TrafficAutoProfileDetector()
         relayClient = RelayTunnelClient(
             onDownlinkPacket = { payload ->
-                writeDownlinkPacketToTun(payload, 0, payload.size)
-                recordRelayDownlinkActivityBatched(payload, 0, payload.size)
+                if (!localShaperActive) {
+                    writeDownlinkPacketToTun(payload, 0, payload.size)
+                    recordRelayDownlinkActivityBatched(payload, 0, payload.size)
+                }
             },
             onDownlinkPacketSlice = { buf, off, len ->
-                writeDownlinkPacketToTun(buf, off, len)
-                recordRelayDownlinkActivityBatched(buf, off, len)
+                if (!localShaperActive) {
+                    writeDownlinkPacketToTun(buf, off, len)
+                    recordRelayDownlinkActivityBatched(buf, off, len)
+                }
             },
         )
         localShaper = LocalTrafficShaper(
             protectDatagram = { sock -> protect(sock) },
             protectStream = { sock -> protect(sock) },
-            onDownlinkPacket = { buf, len -> writeDownlinkPacketToTun(buf, len) },
+            onDownlinkPacket = { buf, len ->
+                if (localShaperActive) {
+                    writeDownlinkPacketToTun(buf, len)
+                }
+            },
             onDownlinkActivity = { tier, bytes, isUdp ->
-                trafficAutoProfileDetector.recordDownlinkBytes(
-                    tier = tier,
-                    byteLength = bytes,
-                    isUdp = isUdp,
-                    nowMs = SystemClock.elapsedRealtime(),
-                )
+                if (localShaperActive) {
+                    trafficAutoProfileDetector.recordDownlinkBytes(
+                        tier = tier,
+                        byteLength = bytes,
+                        isUdp = isUdp,
+                        nowMs = SystemClock.elapsedRealtime(),
+                    )
+                }
             },
         )
     }
@@ -296,8 +315,10 @@ class JiterVpnService : VpnService() {
         isRunning = true
         fullInternetTunnelActive = false
         localShaperActive = false
+        relayStandbyEnabled = false
         controlPlaneActive = false
         relayConnectDiag = null
+        hybridArbiter.reset(RouteChoice.NATIVE, SystemClock.elapsedRealtime())
         rxStatBatchCount = 0
         rxStatTcpBytesByTier.fill(0)
         rxStatUdpBytesByTier.fill(0)
@@ -330,6 +351,45 @@ class JiterVpnService : VpnService() {
         }
     }
 
+    private data class StartupNativeProbe(
+        val metrics: RouteMetrics?,
+        val linkCapacityMbps: Double?,
+        val samplesSubmitted: Int,
+    )
+
+    private suspend fun probeStartupNativeBaseline(): StartupNativeProbe {
+        val ewma = BitwiseEwmaEstimator()
+        var lastLoss = 0.0
+        var lastCap: Double? = null
+        var submitted = 0
+        for (i in 0 until STARTUP_PARALLEL_PROBES) {
+            if (!isRunning) break
+            if (i > 0) delay(STARTUP_PARALLEL_PROBE_GAP_MS)
+            val s = networkMonitor.runProbe(socketProtector = { sock -> protect(sock) })
+            lastLoss = s.lossPct
+            if (s.linkCapacityMbps != null) lastCap = s.linkCapacityMbps
+            val rtt = s.rttMs
+            if (rtt != null && rtt.isFinite() && rtt > 0.0) {
+                ewma.update(rtt, s.timestampMs)
+                synchronized(engineLock) {
+                    engineAdapter?.submitRtt(rtt, s.timestampMs)
+                }
+                submitted += 1
+            }
+        }
+        val metrics = if (ewma.isInitialized) {
+            RouteMetrics(
+                srttMs = ewma.srttMs ?: return StartupNativeProbe(null, lastCap, submitted),
+                jitterMs = ewma.jitterMs ?: 0.0,
+                lossPct = lastLoss,
+                bufferbloatMs = ewma.bufferbloatMs ?: 0.0,
+            )
+        } else {
+            null
+        }
+        return StartupNativeProbe(metrics = metrics, linkCapacityMbps = lastCap, samplesSubmitted = submitted)
+    }
+
     private suspend fun bootstrapTunnelAndRunLoop(
         storedCfg: BackendConfig,
         runtimeLabel: String,
@@ -339,114 +399,192 @@ class JiterVpnService : VpnService() {
         var tunnelIp = DEFAULT_TUN_IPV4
         var tunnelMtu = 1280
         var startupNote: String? = null
+        var startupNativeSamples = 0
         val initialProfile = manualProfileOverride ?: TrafficProfile.SAFE_BALANCED
 
         val allowRelayAttempt = cfg.tunnelScope == TunnelScope.HYBRID_AUTO ||
             cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL
+        val isSmartHybridStartup = cfg.tunnelScope == TunnelScope.HYBRID_AUTO &&
+            cfg.routingMode == RoutingMode.HYBRID_ADAPTIVE
 
-        // 1. Try Mode A: Full AEAD Relay via Zero-Config Control Plane or Manual Relay + PSK
-        if (allowRelayAttempt && cfg.hasControlPlane() && !cfg.hasCustomRelay()) {
-            SessionStore.update {
-                it.copy(
-                    sessionState = SessionState.CONNECTING,
-                    statusDetail = "Selecting best server...",
-                )
+        // Patch 2a + 2b: In Smart Hybrid mode, probe Native ISP in parallel with Control Plane /
+        // Relay handshake + 2-hop Relay probe, then commit the faster TUN mode via Formula #1.
+        var startupNativeProbe: StartupNativeProbe? = null
+        var startupRelayMetrics: RouteMetrics? = null
+
+        coroutineScope {
+            val nativeProbeDeferred = if (isSmartHybridStartup && allowRelayAttempt &&
+                (cfg.hasControlPlane() || (cfg.hasCustomRelay() && cfg.hasRelayPsk()))
+            ) {
+                async(Dispatchers.IO) { probeStartupNativeBaseline() }
+            } else {
+                null
             }
-            val boot = ControlPlaneClient.bootstrap(
-                baseUrl = cfg.controlPlaneUrl,
-                appKey = cfg.controlPlaneAppKey,
-                preferredRegion = "",
-                networkType = networkMonitor.getNetworkType(),
-                appVersion = BuildConfig.VERSION_NAME,
-            )
-            if (boot != null && boot.nodes.isNotEmpty()) {
-                for (node in boot.nodes) {
-                    val candidateCfg = ControlPlaneClient.applyToConfig(cfg, node, boot.policy)
-                    val ok = relayClient.connect(
-                        config = candidateCfg,
-                        profile = initialProfile,
-                        socketProtector = { sock -> protect(sock) },
+
+            // 1. Attempt encrypted Relay handshake via Control Plane or Manual Relay + PSK
+            if (allowRelayAttempt && cfg.hasControlPlane() && !cfg.hasCustomRelay()) {
+                SessionStore.update {
+                    it.copy(
+                        sessionState = SessionState.CONNECTING,
+                        statusDetail = "Selecting best route...",
                     )
-                    if (ok) {
-                        cfg = candidateCfg
-                        activeConfig = candidateCfg
-                        networkMonitor.updateProbeEndpoint(cfg.probeHost, cfg.probePort)
-                        controlPlaneActive = true
-                        relayConnectDiag = null
-                        relayReconnectNeeded.set(false)
-                        if (relayClient.isEncrypted &&
-                            (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL ||
-                                cfg.tunnelScope == TunnelScope.HYBRID_AUTO)
-                        ) {
-                            tunMode = ActiveTunMode.FULL_AEAD_RELAY
-                            tunnelIp = relayClient.assignedIpv4 ?: DEFAULT_TUN_IPV4
-                            tunnelMtu = relayClient.acceptedMtu
+                }
+                val boot = ControlPlaneClient.bootstrap(
+                    baseUrl = cfg.controlPlaneUrl,
+                    appKey = cfg.controlPlaneAppKey,
+                    preferredRegion = "",
+                    networkType = networkMonitor.getNetworkType(),
+                    appVersion = BuildConfig.VERSION_NAME,
+                )
+                if (boot != null && boot.nodes.isNotEmpty()) {
+                    for (node in boot.nodes) {
+                        val candidateCfg = ControlPlaneClient.applyToConfig(cfg, node, boot.policy)
+                        val ok = relayClient.connect(
+                            config = candidateCfg,
+                            profile = initialProfile,
+                            socketProtector = { sock -> protect(sock) },
+                        )
+                        if (ok) {
+                            cfg = candidateCfg
+                            activeConfig = candidateCfg
+                            networkMonitor.updateProbeEndpoint(cfg.probeHost, cfg.probePort)
+                            controlPlaneActive = true
+                            relayConnectDiag = null
+                            relayReconnectNeeded.set(false)
+                            break
                         }
-                        break
+                    }
+                    if (!relayClient.isConnected) {
+                        val firstNode = boot.nodes.first().id
+                        val why = relayClient.lastFailureReason ?: "handshake failed"
+                        relayConnectDiag = "CP=OK($firstNode): $why"
+                        startupNote = "Relay nodes busy · smart local shaper active"
+                    }
+                } else {
+                    relayConnectDiag = if (boot == null) "CP timeout/unreachable" else "CP empty nodes"
+                    startupNote = "Auto server standby · smart local shaper active"
+                }
+            } else if (allowRelayAttempt && cfg.hasCustomRelay() && cfg.hasRelayPsk()) {
+                SessionStore.update {
+                    it.copy(
+                        sessionState = SessionState.CONNECTING,
+                        statusDetail = if (isSmartHybridStartup) {
+                            "Probing Native vs Relay..."
+                        } else {
+                            "Connecting encrypted tunnel..."
+                        },
+                    )
+                }
+                val connected = relayClient.connect(
+                    config = cfg,
+                    profile = initialProfile,
+                    socketProtector = { sock -> protect(sock) },
+                )
+                relayReconnectNeeded.set(false)
+                if (connected && relayClient.isEncrypted) {
+                    relayConnectDiag = null
+                } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL &&
+                    cfg.failurePolicy == FailurePolicy.FAIL_CLOSED
+                ) {
+                    relayConnectDiag = relayClient.lastFailureReason ?: "handshake failed"
+                    tunMode = ActiveTunMode.FULL_AEAD_RELAY
+                    startupNote = "Relay handshake failed · Fail-Closed lockdown active"
+                } else {
+                    relayConnectDiag = relayClient.lastFailureReason ?: "relay unreachable"
+                    startupNote = "Relay unreachable · smart local shaper fallback"
+                }
+            } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL) {
+                if (cfg.failurePolicy == FailurePolicy.FAIL_CLOSED) {
+                    tunMode = ActiveTunMode.FULL_AEAD_RELAY
+                    startupNote = "Full Tunnel requires Relay + PSK · Fail-Closed lockdown"
+                } else {
+                    startupNote = "Full Tunnel requires Relay + PSK · safe diagnostic fallback"
+                }
+            }
+
+            // Probe connected Relay twice in Smart Hybrid mode so 2-hop RTT (Leg 1 + Leg 2) settles
+            if (isSmartHybridStartup && relayClient.isConnected && relayClient.isEncrypted) {
+                for (i in 0 until STARTUP_PARALLEL_PROBES) {
+                    if (!isRunning) break
+                    if (i > 0) delay(STARTUP_PARALLEL_PROBE_GAP_MS)
+                    val rp = relayClient.probeRelay(
+                        profile = initialProfile,
+                        fecMode = FecMode.OFF,
+                        bgPacerRatio = 1.0,
+                    )
+                    if (rp.reachable && rp.routeMetrics != null) {
+                        startupRelayMetrics = rp.routeMetrics
                     }
                 }
-                if (!relayClient.isConnected) {
-                    val firstNode = boot.nodes.first().id
-                    val why = relayClient.lastFailureReason ?: "handshake failed"
-                    relayConnectDiag = "CP=OK($firstNode): $why"
-                    startupNote = "Relay nodes busy · smart local shaper active"
-                }
-            } else {
-                relayConnectDiag = if (boot == null) "CP timeout/unreachable" else "CP empty nodes"
-                startupNote = "Auto server standby · smart local shaper active"
             }
-        } else if (allowRelayAttempt && cfg.hasCustomRelay() && cfg.hasRelayPsk()) {
-            SessionStore.update {
-                it.copy(
-                    sessionState = SessionState.CONNECTING,
-                    statusDetail = "Connecting encrypted tunnel...",
+
+            startupNativeProbe = nativeProbeDeferred?.await()
+        }
+
+        startupNativeSamples = startupNativeProbe?.samplesSubmitted ?: 0
+
+        // Commit decision before `establishTun()` (Patch 2b)
+        val nowBootMs = SystemClock.elapsedRealtime()
+        if (relayClient.isConnected && relayClient.isEncrypted) {
+            if (isSmartHybridStartup) {
+                val decision = hybridArbiter.decideStartupRoute(
+                    tunnelScope = cfg.tunnelScope,
+                    routingMode = cfg.routingMode,
+                    profile = initialProfile,
+                    nativeMetrics = startupNativeProbe?.metrics,
+                    relayMetrics = startupRelayMetrics,
+                    relayAvailable = true,
+                    nativeBandwidthMbps = startupNativeProbe?.linkCapacityMbps,
+                    nowMs = nowBootMs,
                 )
-            }
-            val connected = relayClient.connect(
-                config = cfg,
-                profile = initialProfile,
-                socketProtector = { sock -> protect(sock) },
-            )
-            relayReconnectNeeded.set(false)
-            if (connected && relayClient.isEncrypted) {
-                relayConnectDiag = null
+                relayStandbyEnabled = cfg.hasCustomRelay() && cfg.hasRelayPsk()
+                if (decision.chosenRoute == RouteChoice.RELAY) {
+                    tunMode = ActiveTunMode.FULL_AEAD_RELAY
+                    tunnelIp = relayClient.assignedIpv4 ?: DEFAULT_TUN_IPV4
+                    tunnelMtu = relayClient.acceptedMtu
+                    startupNote = decision.reason
+                } else {
+                    // Keep relayClient connected in warm standby for Patch 3 live failover!
+                    tunMode = ActiveTunMode.DIAGNOSTIC
+                    tunnelIp = DEFAULT_TUN_IPV4
+                    startupNote = decision.reason
+                }
+            } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL ||
+                cfg.tunnelScope == TunnelScope.HYBRID_AUTO
+            ) {
                 tunMode = ActiveTunMode.FULL_AEAD_RELAY
                 tunnelIp = relayClient.assignedIpv4 ?: DEFAULT_TUN_IPV4
                 tunnelMtu = relayClient.acceptedMtu
-            } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL &&
-                cfg.failurePolicy == FailurePolicy.FAIL_CLOSED
-            ) {
-                relayConnectDiag = relayClient.lastFailureReason ?: "handshake failed"
-                tunMode = ActiveTunMode.FULL_AEAD_RELAY
-                startupNote = "Relay handshake failed · Fail-Closed lockdown active"
-            } else {
-                relayConnectDiag = relayClient.lastFailureReason ?: "relay unreachable"
-                startupNote = "Relay unreachable · smart local shaper fallback"
+                hybridArbiter.reset(initialRoute = RouteChoice.RELAY, nowMs = nowBootMs)
             }
-        } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL) {
-            if (cfg.failurePolicy == FailurePolicy.FAIL_CLOSED) {
-                tunMode = ActiveTunMode.FULL_AEAD_RELAY
-                startupNote = "Full Tunnel requires Relay + PSK · Fail-Closed lockdown"
-            } else {
-                startupNote = "Full Tunnel requires Relay + PSK · safe diagnostic fallback"
-            }
+        } else {
+            relayStandbyEnabled = isSmartHybridStartup && cfg.hasCustomRelay() && cfg.hasRelayPsk()
+            hybridArbiter.reset(
+                initialRoute = if (tunMode == ActiveTunMode.FULL_AEAD_RELAY) {
+                    RouteChoice.RELAY
+                } else {
+                    RouteChoice.NATIVE
+                },
+                nowMs = nowBootMs,
+            )
         }
 
-        // 2. Mode B (Stage 6 Hybrid Fallback / Local Shaper):
-        //    Whenever no VPS AEAD tunnel is active and scope allows Hybrid/Local, start the
-        //    native smoltcp + non-blocking UDP Local Traffic Shaper (0.0.0.0/0, zero VPS needed!)
+        // 2. Mode B (Stage 6 Hybrid Fallback / Smart Local Shaper):
+        //    Whenever no VPS AEAD tunnel is committed and scope allows Hybrid/Local, start the
+        //    native smoltcp + non-blocking UDP Local Traffic Shaper (0.0.0.0/0, full 1500 MTU)
         val wantsLocalShaper = tunMode != ActiveTunMode.FULL_AEAD_RELAY &&
             (cfg.tunnelScope == TunnelScope.HYBRID_AUTO ||
                 cfg.tunnelScope == TunnelScope.LOCAL_SHAPER_ONLY)
 
         if (wantsLocalShaper) {
-            // Mode B has zero UDP/AEAD encapsulation overhead -> full 1500 MTU boosts TCP payload +18%
             val localMtu = LOCAL_SHAPER_MTU
             if (LocalTcpNativeBridge.isSupported() && localShaper.start(mtu = localMtu)) {
                 tunMode = ActiveTunMode.LOCAL_SHAPER
                 tunnelMtu = localMtu
                 localShaperActive = true
-                relayReconnectNeeded.set(false)
+                if (!relayStandbyEnabled) {
+                    relayReconnectNeeded.set(false)
+                }
             } else {
                 tunMode = ActiveTunMode.DIAGNOSTIC
                 localShaperActive = false
@@ -486,6 +624,7 @@ class JiterVpnService : VpnService() {
 
         val activeInit = SessionStore.snapshot.value.copy(
             sessionState = SessionState.ACTIVE,
+            selectedRoute = if (fullInternetTunnelActive) RouteChoice.RELAY else RouteChoice.NATIVE,
             controlPlaneActive = controlPlaneActive,
             localShaperActive = localShaperActive,
             relayConnected = relayClient.isConnected,
@@ -513,7 +652,7 @@ class JiterVpnService : VpnService() {
                 engineAdapter?.resetBaseline(null)
             }
             baselineResetRequested.set(true)
-            if (!localShaperActive && activeConfig.hasCustomRelay()) {
+            if ((!localShaperActive || relayStandbyEnabled) && activeConfig.hasCustomRelay()) {
                 relayReconnectNeeded.set(true)
             }
             SessionStore.update { current ->
@@ -526,7 +665,125 @@ class JiterVpnService : VpnService() {
 
         startTunDataPlaneThread(pfd)
 
-        runClosedLoopMonitor(startupNote)
+        runClosedLoopMonitor(
+            initialFallbackWarning = startupNote,
+            preWarmedStartup = startupNativeSamples >= STARTUP_PARALLEL_PROBES,
+        )
+    }
+
+    /**
+     * Patch 3: Live TUN Hot-Switch (`LOCAL_SHAPER <-> FULL_AEAD_RELAY`) on `Dispatchers.IO`
+     * without tearing down Foreground Service or dropping standby Relay sessions.
+     */
+    private fun hotSwitchTunMode(
+        targetMode: ActiveTunMode,
+        cfg: BackendConfig,
+        profile: TrafficProfile,
+        pacerLinkMbps: Double?,
+    ): Boolean {
+        if (!isRunning) return false
+        val currentlyRelay = fullInternetTunnelActive && !localShaperActive
+        val currentlyLocal = localShaperActive && !fullInternetTunnelActive
+        if (targetMode == ActiveTunMode.FULL_AEAD_RELAY && currentlyRelay) return true
+        if (targetMode == ActiveTunMode.LOCAL_SHAPER && currentlyLocal) return true
+
+        return when (targetMode) {
+            ActiveTunMode.FULL_AEAD_RELAY -> {
+                if (!relayClient.isConnected || !relayClient.isEncrypted) {
+                    val ok = relayClient.connect(
+                        config = cfg,
+                        profile = profile,
+                        socketProtector = { sock -> protect(sock) },
+                    )
+                    if (!ok || !relayClient.isEncrypted) return false
+                }
+                val newIp = relayClient.assignedIpv4 ?: DEFAULT_TUN_IPV4
+                val newMtu = relayClient.acceptedMtu
+                val newPfd = establishTun(
+                    localIpv4 = newIp,
+                    mtu = newMtu,
+                    mode = ActiveTunMode.FULL_AEAD_RELAY,
+                ) ?: return false
+
+                val oldPfd = tunInterface
+                val oldOut: FileOutputStream?
+                synchronized(tunWriteLock) {
+                    oldOut = tunOutStream
+                    tunOutStream = FileOutputStream(newPfd.fileDescriptor)
+                }
+
+                // Flip mode flags BEFORE closing old TUN so downlink callbacks route cleanly
+                localShaperActive = false
+                fullInternetTunnelActive = true
+                activeTunnelIp = newIp
+                tunInterface = newPfd
+
+                try {
+                    oldOut?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    oldPfd?.close()
+                } catch (_: Exception) {
+                }
+                stopTunDataPlaneThread()
+                localShaper.stop()
+
+                startTunDataPlaneThread(newPfd)
+                relayClient.syncPolicy(
+                    profile = profile,
+                    fecMode = currentFecMode,
+                    bgPacerRatio = currentBgPacerRatio,
+                    estimatedLinkMbps = pacerLinkMbps,
+                )
+                true
+            }
+            ActiveTunMode.LOCAL_SHAPER -> {
+                if (!LocalTcpNativeBridge.isSupported() || !localShaper.start(mtu = LOCAL_SHAPER_MTU)) {
+                    return false
+                }
+                val newPfd = establishTun(
+                    localIpv4 = DEFAULT_TUN_IPV4,
+                    mtu = LOCAL_SHAPER_MTU,
+                    mode = ActiveTunMode.LOCAL_SHAPER,
+                )
+                if (newPfd == null) {
+                    localShaper.stop()
+                    return false
+                }
+
+                val oldPfd = tunInterface
+                val oldOut: FileOutputStream?
+                synchronized(tunWriteLock) {
+                    oldOut = tunOutStream
+                    tunOutStream = FileOutputStream(newPfd.fileDescriptor)
+                }
+
+                // Flip mode flags while keeping relayClient connected in warm standby!
+                localShaperActive = true
+                fullInternetTunnelActive = false
+                activeTunnelIp = DEFAULT_TUN_IPV4
+                tunInterface = newPfd
+
+                try {
+                    oldOut?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    oldPfd?.close()
+                } catch (_: Exception) {
+                }
+                stopTunDataPlaneThread()
+
+                synchronized(engineLock) {
+                    engineAdapter?.configureSchedulerPacer(1.0, pacerLinkMbps ?: 25.0)
+                }
+                localShaper.updatePacer(currentBgPacerRatio, pacerLinkMbps)
+                startTunDataPlaneThread(newPfd)
+                true
+            }
+            ActiveTunMode.DIAGNOSTIC -> false
+        }
     }
 
     private fun startTunDataPlaneThread(pfd: ParcelFileDescriptor) {
@@ -884,11 +1141,15 @@ class JiterVpnService : VpnService() {
         }
     }
 
-    private suspend fun runClosedLoopMonitor(initialFallbackWarning: String?) {
+    private suspend fun runClosedLoopMonitor(
+        initialFallbackWarning: String?,
+        preWarmedStartup: Boolean = false,
+    ) {
         var persistentWarning = initialFallbackWarning
-        var didStartupWarmup = false
+        var didStartupWarmup = preWarmedStartup
         val baselineWindow = ArrayDeque<Pair<Long, Double>>(64)
         var steadyLowJitterStreak = 0
+        var lastStandbyReconnectMs = 0L
 
         while (serviceScope.isActive && isRunning) {
             if (baselineResetRequested.getAndSet(false)) {
@@ -907,19 +1168,31 @@ class JiterVpnService : VpnService() {
                 packetAssessment = packetAssessment,
             )
 
-            // Handle dynamic Relay connect / live endpoint or PSK hot-swap when not in Local Shaper mode
-            if (!localShaperActive && cfg.hasCustomRelay()) {
-                val shouldReconnect = relayReconnectNeeded.getAndSet(false) ||
+            // Patch 3: Maintain Relay session both when Mode A is active AND in warm standby during
+            // Mode B Smart Hybrid so we can continuously monitor Relay 2-hop RTT for live failover.
+            val monitorRelay = cfg.hasCustomRelay() && (!localShaperActive || relayStandbyEnabled)
+            if (monitorRelay) {
+                val explicitReconnect = relayReconnectNeeded.getAndSet(false)
+                val needsReconnect = explicitReconnect ||
                     !relayClient.matchesConfig(cfg) ||
                     !relayClient.isConnected
-                if (shouldReconnect) {
+                val backoffOk = !localShaperActive ||
+                    explicitReconnect ||
+                    (nowElapsedMs - lastStandbyReconnectMs) >= STANDBY_RECONNECT_BACKOFF_MS
+                if (needsReconnect && backoffOk) {
+                    lastStandbyReconnectMs = nowElapsedMs
                     val ok = relayClient.connect(
                         config = cfg,
                         profile = effectiveProfile,
                         socketProtector = { sock -> protect(sock) },
                     )
                     if (ok) {
-                        persistentWarning = null
+                        relayConnectDiag = null
+                        if (!localShaperActive) {
+                            persistentWarning = null
+                        }
+                    } else if (localShaperActive) {
+                        relayConnectDiag = relayClient.lastFailureReason
                     }
                 }
             } else if (!localShaperActive && (relayClient.isConnected || relayReconnectNeeded.getAndSet(false))) {
@@ -968,11 +1241,11 @@ class JiterVpnService : VpnService() {
             val pacerLinkMbps = scorerBandwidthMbps ?: observedThroughputMbps
             val displayThroughputMbps = observedThroughputMbps ?: sample.linkCapacityMbps
 
-            val relayProbe = if (!localShaperActive && cfg.hasCustomRelay()) {
+            val relayProbe = if (monitorRelay && relayClient.isConnected) {
                 relayClient.probeRelay(
                     profile = effectiveProfile,
-                    fecMode = currentFecMode,
-                    bgPacerRatio = currentBgPacerRatio,
+                    fecMode = if (localShaperActive) FecMode.OFF else currentFecMode,
+                    bgPacerRatio = if (localShaperActive) 1.0 else currentBgPacerRatio,
                 )
             } else {
                 null
@@ -1026,6 +1299,58 @@ class JiterVpnService : VpnService() {
             val (runtimeLabel, engineOut) = stepOut
             val baseDecision = engineOut.decision
 
+            // Patches 1 + 3 + 4 + 5: Evaluate Smart Hybrid hot-switch before actuation & snapshot
+            if (cfg.tunnelScope == TunnelScope.HYBRID_AUTO &&
+                cfg.routingMode == RoutingMode.HYBRID_ADAPTIVE &&
+                (localShaperActive || fullInternetTunnelActive)
+            ) {
+                val nativeMetrics = if (sample.networkType == "Offline") {
+                    null
+                } else {
+                    val srtt = engineOut.srttMs ?: sample.rttMs
+                    if (srtt != null) {
+                        RouteMetrics(
+                            srttMs = srtt,
+                            jitterMs = engineOut.jitterMs ?: 0.0,
+                            lossPct = sample.lossPct,
+                            bufferbloatMs = engineOut.bufferbloatMs ?: 0.0,
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val switchDecision = hybridArbiter.evaluateHotSwitch(
+                    nowMs = sample.timestampMs,
+                    tunnelScope = cfg.tunnelScope,
+                    routingMode = cfg.routingMode,
+                    failurePolicy = cfg.failurePolicy,
+                    profile = effectiveProfile,
+                    nativeMetrics = nativeMetrics,
+                    nativeRecentFailures = sample.recentFailures,
+                    relayMetrics = relayProbe?.routeMetrics,
+                    relayReachable = relayProbe?.reachable == true && relayClient.isConnected && relayClient.isEncrypted,
+                    relayRecentFailures = relayProbe?.recentFailures ?: 0,
+                    nativeBandwidthMbps = scorerBandwidthMbps,
+                )
+                if (switchDecision.shouldHotSwitch) {
+                    val targetTunMode = if (switchDecision.targetRoute == RouteChoice.RELAY) {
+                        ActiveTunMode.FULL_AEAD_RELAY
+                    } else {
+                        ActiveTunMode.LOCAL_SHAPER
+                    }
+                    val switched = hotSwitchTunMode(
+                        targetMode = targetTunMode,
+                        cfg = cfg,
+                        profile = effectiveProfile,
+                        pacerLinkMbps = pacerLinkMbps,
+                    )
+                    if (switched) {
+                        hybridArbiter.confirmSwitchApplied(switchDecision.targetRoute, sample.timestampMs)
+                        persistentWarning = switchDecision.reason
+                    }
+                }
+            }
+
             val effectiveFec = when {
                 localShaperActive -> FecMode.OFF // XOR FEC requires remote jiter-relay endpoint
                 cfg.fecPolicy == FecPolicy.AUTO_ADAPTIVE -> baseDecision.fecMode
@@ -1051,9 +1376,11 @@ class JiterVpnService : VpnService() {
                 )
             }
 
+            // Patch 1: effectiveRoute now reflects the true active Smart Hybrid decision (Mode B
+            // Native vs Mode A Relay), while strictly preserving Full TUN & Privacy policies.
             val effectiveRoute = when {
-                localShaperActive -> RouteChoice.NATIVE
                 fullInternetTunnelActive && relayClient.isConnected -> RouteChoice.RELAY
+                localShaperActive -> RouteChoice.NATIVE
                 cfg.routingMode == RoutingMode.PRIVACY_ALWAYS_TUNNEL && relayClient.isConnected ->
                     RouteChoice.RELAY
                 !cfg.hasCustomRelay() -> RouteChoice.NATIVE
@@ -1099,7 +1426,11 @@ class JiterVpnService : VpnService() {
                 } else if (relayDownLockdown) {
                     append("Relay unreachable · Fail-Closed lockdown active")
                 } else if (localShaperActive) {
-                    append("Local Shaper (${localStats.activeUdpFlows}u/${localStats.activeTcpFlows}t) · $detectionSource")
+                    if (relayStandbyEnabled && relayStats.connected && relayStats.region != null) {
+                        append("Smart Hybrid · Local Shaper (${relayStats.region} standby) · $detectionSource")
+                    } else {
+                        append("Local Shaper (${localStats.activeUdpFlows}u/${localStats.activeTcpFlows}t) · $detectionSource")
+                    }
                 } else if (persistentWarning != null && !relayStats.connected) {
                     append(persistentWarning)
                 } else if (relayStats.connected && relayStats.region != null) {
@@ -1150,6 +1481,9 @@ class JiterVpnService : VpnService() {
                 assignedTunnelIp = if (fullInternetTunnelActive) activeTunnelIp else relayStats.assignedIpv4,
                 relayRegion = relayStats.region,
                 relayRttMs = relayProbe?.rttMs ?: relayStats.relayRttMs,
+                relayLeg1RttMs = relayProbe?.leg1RttMs ?: relayStats.relayLeg1RttMs,
+                relayLeg2RttMs = relayProbe?.leg2EgressRttMs ?: relayStats.relayLeg2RttMs,
+                hybridSwitchCount = hybridArbiter.switchCount,
                 tunTxPackets = totalTx,
                 tunRxPackets = totalRx,
                 fecRecoveredPackets = relayStats.fecRecoveredTotal,
@@ -1235,8 +1569,10 @@ class JiterVpnService : VpnService() {
         isRunning = false
         fullInternetTunnelActive = false
         localShaperActive = false
+        relayStandbyEnabled = false
         controlPlaneActive = false
         relayConnectDiag = null
+        hybridArbiter.reset()
         sessionJob?.cancel()
         sessionJob = null
         networkMonitor.stopObservingNetwork()
@@ -1294,6 +1630,9 @@ class JiterVpnService : VpnService() {
         private const val DEFAULT_TUN_IPV4 = "10.77.0.2"
         private const val LOCAL_SHAPER_MTU = 1500
         private const val DOWNLINK_STAT_BATCH_PACKETS = 16
+        private const val STARTUP_PARALLEL_PROBES = 2
+        private const val STARTUP_PARALLEL_PROBE_GAP_MS = 100L
+        private const val STANDBY_RECONNECT_BACKOFF_MS = 15_000L
         private const val STARTUP_WARMUP_EXTRA_PROBES = 2
         private const val STARTUP_WARMUP_INTERVAL_MS = 150L
         private const val SCREEN_OFF_WAKE_CHECK_MS = 1_000L

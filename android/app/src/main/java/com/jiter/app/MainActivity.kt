@@ -515,7 +515,15 @@ class MainActivity : AppCompatActivity() {
     private fun updateDeveloperConsoleIfOpen(snapshot: SessionSnapshot, cfg: BackendConfig) {
         val tv = devTelemetryView ?: return
         val rtt = snapshot.srttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "--"
-        val relayRtt = snapshot.relayRttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "--"
+        val relayRtt = snapshot.relayRttMs?.let { total ->
+            val l1 = snapshot.relayLeg1RttMs
+            val l2 = snapshot.relayLeg2RttMs
+            if (l1 != null && l2 != null && l2 > 0.0) {
+                String.format(Locale.US, "%.1f ms (%.0f+%.0f)", total, l1, l2)
+            } else {
+                String.format(Locale.US, "%.1f ms", total)
+            }
+        } ?: "--"
         val jitter = snapshot.jitterMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "--"
         val bloat = snapshot.bufferbloatMs?.let { String.format(Locale.US, "+%.1f ms", it) } ?: "--"
         val loss = snapshot.lossPct?.let { String.format(Locale.US, "%.1f%%", it) } ?: "--"
@@ -537,7 +545,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "JCA"
             }
             val relayDiag = snapshot.relayConnectDiag?.let { " [$it]" } ?: ""
-            appendLine("Tunnel  : AEAD=$aeadLabel | FullTUN=${snapshot.fullInternetTunnelActive} | LocalShaper=${snapshot.localShaperActive}")
+            appendLine("Tunnel  : AEAD=$aeadLabel | FullTUN=${snapshot.fullInternetTunnelActive} | LocalShaper=${snapshot.localShaperActive} | Sw=${snapshot.hybridSwitchCount}")
             appendLine("Local   : ActiveFlows=${snapshot.localActiveFlows} | PacedBG=${snapshot.localPacedBytes / 1024} KB | IP=${snapshot.assignedTunnelIp ?: "-"}")
             appendLine("Relay   : Connected=${snapshot.relayConnected} (${snapshot.relayRegion ?: "-"}) | CP=${snapshot.controlPlaneActive}$relayDiag")
             appendLine("Counters: TX=${snapshot.tunTxPackets} | RX=${snapshot.tunRxPackets} | FEC Recov=${snapshot.fecRecoveredPackets}")

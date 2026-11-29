@@ -5,6 +5,7 @@ import com.jiter.app.bridge.KotlinEngineAdapter
 import com.jiter.app.bridge.NativeEngineBridge
 import com.jiter.app.config.AppLanguage
 import com.jiter.app.config.BackendConfig
+import com.jiter.app.config.FailurePolicy
 import com.jiter.app.config.LanguageManager
 import com.jiter.app.config.RoutingMode
 import com.jiter.app.config.TunnelScope
@@ -26,6 +27,7 @@ import com.jiter.app.relay.EncryptedHelloReqPayload
 import com.jiter.app.relay.EphemeralP256KeyPair
 import com.jiter.app.relay.HelloAckPayload
 import com.jiter.app.relay.HelloReqPayload
+import com.jiter.app.relay.ProbeRespPayload
 import com.jiter.app.relay.RelayCrypto
 import com.jiter.app.relay.RelayProtocol
 import com.jiter.app.relay.RelayTunnelClient
@@ -1799,5 +1801,367 @@ class JiterEngineTest {
         }
         client.close()
         server.close()
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 6.6: Smart Hybrid Routing (Patches 1..5 + Simulation Guardrails)
+    // ------------------------------------------------------------------------
+
+    @Test
+    fun stage66Patch5ProbeRespExtended28ByteAndLegacy24ByteBackwardCompat() {
+        // Legacy 24-byte PROBE_RESP -> relayEgressRttUs defaults to 0
+        val legacy = ByteArray(RelayProtocol.PROBE_RESP_BYTES)
+        RelayProtocol.putU64(legacy, 0, 123_456L)
+        RelayProtocol.putU32(legacy, 8, 250)
+        RelayProtocol.putU32(legacy, 12, 4_000)
+        RelayProtocol.putU32(legacy, 16, 9)
+        RelayProtocol.putU16(legacy, 20, 200)
+        RelayProtocol.putU16(legacy, 22, 1)
+
+        val unpackedLegacy = ProbeRespPayload.unpack(legacy, 0, legacy.size)
+        assertNotNull(unpackedLegacy)
+        assertEquals(123_456L, unpackedLegacy!!.echoTxUs)
+        assertEquals(0L, unpackedLegacy.relayEgressRttUs)
+        assertEquals(0.0, unpackedLegacy.relayEgressRttMs, 1e-6)
+
+        // Stage 6.6 28-byte PROBE_RESP -> carries second-leg egress_rtt_us (15.4 ms = 15400 us)
+        val ext = ByteArray(RelayProtocol.PROBE_RESP_EXTENDED_BYTES)
+        System.arraycopy(legacy, 0, ext, 0, legacy.size)
+        RelayProtocol.putU32(ext, 24, 15_400)
+
+        val unpackedExt = ProbeRespPayload.unpack(ext, 0, ext.size)
+        assertNotNull(unpackedExt)
+        assertEquals(15_400L, unpackedExt!!.relayEgressRttUs)
+        assertEquals(15.4, unpackedExt.relayEgressRttMs, 1e-6)
+    }
+
+    @Test
+    fun stage66Patch2StartupProbeBeforeCommitSelectsOptimalRouteAndHonorsPrivacy() {
+        val arbiter = HybridRouteArbiter()
+
+        // S1: Wi-Fi Native 22 ms vs SurferCloud 2-hop 62.4 ms -> must commit NATIVE (Local Shaper)
+        val s1 = arbiter.decideStartupRoute(
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            profile = TrafficProfile.SAFE_BALANCED,
+            nativeMetrics = RouteMetrics(srttMs = 22.0, jitterMs = 3.0, lossPct = 0.0, bufferbloatMs = 1.0),
+            relayMetrics = RouteMetrics(srttMs = 62.4, jitterMs = 8.0, lossPct = 0.0, bufferbloatMs = 2.0),
+            relayAvailable = true,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertEquals(RouteChoice.NATIVE, s1.chosenRoute)
+
+        // S5: Local IIX Jakarta VPS (10 ms) vs Native ISP (35 ms) -> must commit RELAY immediately
+        val s5 = arbiter.decideStartupRoute(
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = RouteMetrics(srttMs = 35.0, jitterMs = 4.0, lossPct = 0.0, bufferbloatMs = 2.0),
+            relayMetrics = RouteMetrics(srttMs = 10.0, jitterMs = 1.0, lossPct = 0.0, bufferbloatMs = 0.5),
+            relayAvailable = true,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertEquals(RouteChoice.RELAY, s5.chosenRoute)
+
+        // S4b (Second-Leg Trap): Native 65 ms vs Relay 2-hop 73 ms (18 + 55) -> must stay NATIVE
+        val s4b = arbiter.decideStartupRoute(
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = RouteMetrics(srttMs = 65.0, jitterMs = 2.0, lossPct = 0.0, bufferbloatMs = 1.0),
+            relayMetrics = RouteMetrics(srttMs = 73.0, jitterMs = 2.0, lossPct = 0.0, bufferbloatMs = 1.0),
+            relayAvailable = true,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertEquals(RouteChoice.NATIVE, s4b.chosenRoute)
+
+        // S8: Explicit Full Internet Tunnel / Privacy policy ALWAYS commits RELAY
+        val s8Full = arbiter.decideStartupRoute(
+            tunnelScope = TunnelScope.FULL_INTERNET_TUNNEL,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = RouteMetrics(srttMs = 15.0, jitterMs = 1.0, lossPct = 0.0, bufferbloatMs = 0.0),
+            relayMetrics = RouteMetrics(srttMs = 62.4, jitterMs = 5.0, lossPct = 0.0, bufferbloatMs = 2.0),
+            relayAvailable = true,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertEquals(RouteChoice.RELAY, s8Full.chosenRoute)
+
+        val s8Privacy = arbiter.decideStartupRoute(
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.PRIVACY_ALWAYS_TUNNEL,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = RouteMetrics(srttMs = 15.0, jitterMs = 1.0, lossPct = 0.0, bufferbloatMs = 0.0),
+            relayMetrics = RouteMetrics(srttMs = 62.4, jitterMs = 5.0, lossPct = 0.0, bufferbloatMs = 2.0),
+            relayAvailable = true,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertEquals(RouteChoice.RELAY, s8Privacy.chosenRoute)
+    }
+
+    @Test
+    fun stage66Patch1Patch3Patch4HotSwitchRescuesCongestionBlocksBlipsAndRecoversPostMatch() {
+        val arbiter = HybridRouteArbiter()
+        arbiter.reset(initialRoute = RouteChoice.NATIVE, nowMs = 0L)
+
+        val healthyRelay = RouteMetrics(srttMs = 62.0, jitterMs = 4.0, lossPct = 0.0, bufferbloatMs = 1.0)
+
+        // S3: Single isolated blip (recentFailures == 1) even with 8% stale rolling loss must NOT flap GAME!
+        for (tick in 1..5) {
+            val d = arbiter.evaluateHotSwitch(
+                nowMs = 30_000L + tick * 2_000L,
+                tunnelScope = TunnelScope.HYBRID_AUTO,
+                routingMode = RoutingMode.HYBRID_ADAPTIVE,
+                failurePolicy = FailurePolicy.FAIL_OPEN,
+                profile = TrafficProfile.GAME,
+                nativeMetrics = RouteMetrics(srttMs = 24.0, jitterMs = 3.0, lossPct = 8.0, bufferbloatMs = 1.0),
+                nativeRecentFailures = 1,
+                relayMetrics = healthyRelay,
+                relayReachable = true,
+                relayRecentFailures = 0,
+                nativeBandwidthMbps = 50.0,
+            )
+            assertFalse("Single isolated blip must NEVER flap active MLBB match", d.shouldHotSwitch)
+        }
+
+        // S7: Active bulk DOWNLOAD with mild bloat (55 ms, 0% loss) must NOT disrupt TCP transfer
+        for (tick in 1..4) {
+            val d = arbiter.evaluateHotSwitch(
+                nowMs = 45_000L + tick * 2_000L,
+                tunnelScope = TunnelScope.HYBRID_AUTO,
+                routingMode = RoutingMode.HYBRID_ADAPTIVE,
+                failurePolicy = FailurePolicy.FAIL_OPEN,
+                profile = TrafficProfile.DOWNLOAD,
+                nativeMetrics = RouteMetrics(srttMs = 55.0, jitterMs = 5.0, lossPct = 0.0, bufferbloatMs = 30.0),
+                nativeRecentFailures = 0,
+                relayMetrics = RouteMetrics(srttMs = 12.0, jitterMs = 1.0, lossPct = 0.0, bufferbloatMs = 0.0),
+                relayReachable = true,
+                relayRecentFailures = 0,
+                nativeBandwidthMbps = 50.0,
+            )
+            assertFalse("Healthy active DOWNLOAD must not hot-switch", d.shouldHotSwitch)
+        }
+
+        // S2a: Native ISP explodes during GAME (145 ms, jitter 30 ms, 12% loss, 2 recent drops)
+        // Must require 3 consecutive confirmation ticks, then rescue to RELAY!
+        val explodedNative = RouteMetrics(srttMs = 145.0, jitterMs = 30.0, lossPct = 12.0, bufferbloatMs = 95.0)
+        val t1 = arbiter.evaluateHotSwitch(
+            nowMs = 60_000L,
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            failurePolicy = FailurePolicy.FAIL_OPEN,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = explodedNative,
+            nativeRecentFailures = 2,
+            relayMetrics = healthyRelay,
+            relayReachable = true,
+            relayRecentFailures = 0,
+            nativeBandwidthMbps = 8.0,
+        )
+        val t2 = arbiter.evaluateHotSwitch(
+            nowMs = 62_000L,
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            failurePolicy = FailurePolicy.FAIL_OPEN,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = explodedNative,
+            nativeRecentFailures = 2,
+            relayMetrics = healthyRelay,
+            relayReachable = true,
+            relayRecentFailures = 0,
+            nativeBandwidthMbps = 8.0,
+        )
+        val t3 = arbiter.evaluateHotSwitch(
+            nowMs = 64_000L,
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            failurePolicy = FailurePolicy.FAIL_OPEN,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = explodedNative,
+            nativeRecentFailures = 2,
+            relayMetrics = healthyRelay,
+            relayReachable = true,
+            relayRecentFailures = 0,
+            nativeBandwidthMbps = 8.0,
+        )
+        assertFalse(t1.shouldHotSwitch)
+        assertFalse(t2.shouldHotSwitch)
+        assertTrue("3rd consecutive tick must rescue lagging GAME to RELAY", t3.shouldHotSwitch)
+        assertEquals(RouteChoice.RELAY, t3.targetRoute)
+        arbiter.confirmSwitchApplied(RouteChoice.RELAY, 64_000L)
+
+        // S2b: Native recovers to 20 ms while GAME match is still ongoing & Relay is GREEN -> MUST HOLD!
+        val recoveredNative = RouteMetrics(srttMs = 20.0, jitterMs = 2.0, lossPct = 0.0, bufferbloatMs = 0.5)
+        for (tick in 1..4) {
+            val hold = arbiter.evaluateHotSwitch(
+                nowMs = 95_000L + tick * 2_000L,
+                tunnelScope = TunnelScope.HYBRID_AUTO,
+                routingMode = RoutingMode.HYBRID_ADAPTIVE,
+                failurePolicy = FailurePolicy.FAIL_OPEN,
+                profile = TrafficProfile.GAME,
+                nativeMetrics = recoveredNative,
+                nativeRecentFailures = 0,
+                relayMetrics = healthyRelay,
+                relayReachable = true,
+                relayRecentFailures = 0,
+                nativeBandwidthMbps = 50.0,
+            )
+            assertFalse("Game GREEN lock must protect ongoing match on healthy Relay", hold.shouldHotSwitch)
+        }
+
+        // S2c: User exits GAME -> SAFE_BALANCED -> asymmetric +6 pt return hysteresis switches back to NATIVE!
+        var switchedBack = false
+        for (tick in 1..3) {
+            val back = arbiter.evaluateHotSwitch(
+                nowMs = 110_000L + tick * 2_000L,
+                tunnelScope = TunnelScope.HYBRID_AUTO,
+                routingMode = RoutingMode.HYBRID_ADAPTIVE,
+                failurePolicy = FailurePolicy.FAIL_OPEN,
+                profile = TrafficProfile.SAFE_BALANCED,
+                nativeMetrics = recoveredNative,
+                nativeRecentFailures = 0,
+                relayMetrics = healthyRelay,
+                relayReachable = true,
+                relayRecentFailures = 0,
+                nativeBandwidthMbps = 50.0,
+            )
+            if (tick < 3) {
+                assertFalse(back.shouldHotSwitch)
+            } else {
+                switchedBack = back.shouldHotSwitch && back.targetRoute == RouteChoice.NATIVE
+            }
+        }
+        assertTrue("Post-match SAFE_BALANCED must return cleanly to faster 20 ms Native", switchedBack)
+        arbiter.confirmSwitchApplied(RouteChoice.NATIVE, 116_000L)
+        assertEquals(2, arbiter.switchCount)
+
+        // Emergency blackhole failover: if on RELAY and Relay dies under FAIL_OPEN -> immediate failover
+        arbiter.reset(initialRoute = RouteChoice.RELAY, nowMs = 200_000L)
+        val failover = arbiter.evaluateHotSwitch(
+            nowMs = 202_000L, // even inside cooldown!
+            tunnelScope = TunnelScope.HYBRID_AUTO,
+            routingMode = RoutingMode.HYBRID_ADAPTIVE,
+            failurePolicy = FailurePolicy.FAIL_OPEN,
+            profile = TrafficProfile.GAME,
+            nativeMetrics = recoveredNative,
+            nativeRecentFailures = 0,
+            relayMetrics = null,
+            relayReachable = false,
+            relayRecentFailures = 3,
+            nativeBandwidthMbps = 50.0,
+        )
+        assertTrue("Dead Relay under FAIL_OPEN must immediately rescue to NATIVE", failover.shouldHotSwitch)
+        assertEquals(RouteChoice.NATIVE, failover.targetRoute)
+    }
+
+    @Test
+    fun stage66RelayTunnelClientSumsSecondLegAndToleratesSingleProbeDrop() {
+        val serverSock = DatagramSocket(0)
+        serverSock.soTimeout = 100
+        val stopServer = AtomicBoolean(false)
+        val dropNextProbe = AtomicBoolean(false)
+
+        val serverThread = Thread {
+            val buf = ByteArray(2048)
+            val pkt = DatagramPacket(buf, buf.size)
+            var txSeq = 1
+            while (!stopServer.get() && !serverSock.isClosed) {
+                try {
+                    pkt.length = buf.size
+                    serverSock.receive(pkt)
+                    val hdr = WireHeader.unpack(buf, pkt.length) ?: continue
+                    val pOff = RelayProtocol.WIRE_HEADER_BYTES
+                    when (hdr.msgType) {
+                        RelayProtocol.MSG_HELLO_REQ -> {
+                            val ack = ByteArray(RelayProtocol.HELLO_ACK_BYTES)
+                            RelayProtocol.putU16(ack, 0, 1280)
+                            RelayProtocol.putU16(
+                                ack,
+                                2,
+                                RelayProtocol.RELAY_CAP_XOR_FEC or RelayProtocol.RELAY_CAP_EGRESS_PROBE,
+                            )
+                            val tag = "JKT-L2".toByteArray(Charsets.UTF_8)
+                            System.arraycopy(tag, 0, ack, 4, tag.size)
+                            val resp = WireHeader(
+                                msgType = RelayProtocol.MSG_HELLO_ACK,
+                                trafficTier = RelayProtocol.TIER_GAME,
+                                flags = 0,
+                                sessionId = hdr.sessionId,
+                                sequence = txSeq++,
+                                payloadLen = ack.size,
+                                pacerQ8 = 255,
+                                fecMode = 0,
+                            ).frameBytes(ack)
+                            serverSock.send(DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+                        }
+                        RelayProtocol.MSG_PROBE_REQ -> {
+                            if (dropNextProbe.get()) {
+                                // Simulate UDP drop on both retry attempts
+                                continue
+                            }
+                            val echoUs = RelayProtocol.getU64(buf, pOff)
+                            val respPayload = ByteArray(RelayProtocol.PROBE_RESP_EXTENDED_BYTES)
+                            RelayProtocol.putU64(respPayload, 0, echoUs)
+                            RelayProtocol.putU32(respPayload, 8, 0)
+                            RelayProtocol.putU32(respPayload, 12, 500)
+                            RelayProtocol.putU32(respPayload, 16, 0)
+                            RelayProtocol.putU16(respPayload, 20, 255)
+                            RelayProtocol.putU16(respPayload, 22, 0)
+                            RelayProtocol.putU32(respPayload, 24, 15_400) // 15.4 ms second leg!
+                            val resp = WireHeader(
+                                msgType = RelayProtocol.MSG_PROBE_RESP,
+                                trafficTier = RelayProtocol.TIER_GAME,
+                                flags = 0,
+                                sessionId = hdr.sessionId,
+                                sequence = txSeq++,
+                                payloadLen = respPayload.size,
+                                pacerQ8 = 255,
+                                fecMode = 0,
+                            ).frameBytes(respPayload)
+                            serverSock.send(DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val client = RelayTunnelClient(onDownlinkPacket = {})
+            val cfg = BackendConfig(
+                relayHost = "127.0.0.1",
+                relayPort = serverSock.localPort,
+                relayPsk = "",
+            )
+            assertTrue(client.connect(cfg, TrafficProfile.GAME) { true })
+
+            // Patch 5: probeRelay must add 15.4 ms second leg onto Leg 1 RTT
+            val p1 = client.probeRelay(TrafficProfile.GAME, FecMode.OFF, 1.0)
+            assertTrue(p1.reachable)
+            assertNotNull(p1.leg1RttMs)
+            assertNotNull(p1.leg2EgressRttMs)
+            assertEquals(15.4, p1.leg2EgressRttMs!!, 1e-3)
+            assertTrue("Total 2-hop RTT must include 15.4 ms second leg", p1.rttMs!! >= 15.4)
+            assertTrue("RouteMetrics SRTT must reflect 2-hop RTT", p1.routeMetrics!!.srttMs >= 15.4)
+
+            // Patch 4: 1 full probe timeout cycle must NOT falsely mark Relay disconnected!
+            dropNextProbe.set(true)
+            val miss1 = client.probeRelay(TrafficProfile.GAME, FecMode.OFF, 1.0)
+            assertTrue("Single probe drop must keep session reachable (grace of 3 misses)", miss1.reachable)
+            assertTrue(client.isConnected)
+            assertEquals(1, miss1.recentFailures)
+
+            // Recovery clears consecutive failures cleanly
+            dropNextProbe.set(false)
+            val p2 = client.probeRelay(TrafficProfile.GAME, FecMode.OFF, 1.0)
+            assertTrue(p2.reachable)
+            assertTrue(client.isConnected)
+
+            client.disconnect(sendGoodbye = false)
+        } finally {
+            stopServer.set(true)
+            serverSock.close()
+            serverThread.join(1_000L)
+        }
     }
 }

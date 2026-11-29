@@ -1,4 +1,4 @@
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use jiter_relay::protocol::{
     pacer_ratio_to_q8, EncryptedHelloAckPayload, EncryptedHelloReqPayload, HelloAckPayload,
     HelloReqPayload, MsgType, PolicySyncPayload, ProbeReqPayload, ProbeRespPayload, TrafficTier,
     WireHeader, FLAG_ENCRYPTED, FLAG_FEC_PARITY, FLAG_GOODBYE, RELAY_CAP_AEAD_CHACHA20,
-    WIRE_HEADER_BYTES, WIRE_VERSION,
+    RELAY_CAP_EGRESS_PROBE, WIRE_HEADER_BYTES, WIRE_VERSION,
 };
 use jiter_relay::scheduler::DownstreamScheduler;
 use jiter_relay::server::{RelayConfig, RelayMode, RelayServer};
@@ -861,4 +861,144 @@ fn stage65_in_place_aead_zero_alloc_and_out_of_order_500_packets() {
             .decrypt_into_and_check_replay(sid, seq, &aad, &ct_buf[..n], &mut pt_buf)
             .is_none());
     }
+}
+
+#[test]
+fn stage66_probe_resp_reports_second_leg_egress_rtt_and_backward_compat() {
+    // 1. Legacy 24-byte ProbeResp unpacks with egress_rtt_us == 0
+    let legacy = ProbeRespPayload {
+        echo_tx_us: 42_000,
+        relay_rx_loss_bps: 150,
+        relay_queue_us: 3_200,
+        relay_fec_recovered: 7,
+        relay_pacer_q8: 200,
+        relay_fec_mode: 1,
+        egress_rtt_us: 15_400,
+    };
+    let legacy_24 = legacy.pack();
+    let unpacked_legacy = ProbeRespPayload::unpack(&legacy_24).expect("unpack 24B");
+    assert_eq!(unpacked_legacy.echo_tx_us, 42_000);
+    assert_eq!(unpacked_legacy.egress_rtt_us, 0);
+
+    let extended_28 = legacy.pack_extended();
+    let unpacked_ext = ProbeRespPayload::unpack(&extended_28).expect("unpack 28B");
+    assert_eq!(unpacked_ext.egress_rtt_us, 15_400);
+
+    // 2. Live RelayServer measures second leg against local TCP listener & sets RELAY_CAP_EGRESS_PROBE
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind egress mock");
+    let listener_addr = listener.local_addr().expect("egress mock addr");
+    let mock_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mock_stop_bg = std::sync::Arc::clone(&mock_stop);
+    let _ = listener.set_nonblocking(true);
+    let mock_handle = thread::spawn(move || {
+        while !mock_stop_bg.load(Ordering::Relaxed) {
+            if let Ok((_stream, _)) = listener.accept() {
+                // Accept and immediately close
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let cfg = RelayConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        region_tag: "JKT-1".to_string(),
+        mode: RelayMode::Echo,
+        egress_probe_target: Some(listener_addr),
+        egress_probe_interval_ms: 200,
+        ..RelayConfig::default()
+    };
+    let mut server = RelayServer::bind(cfg).expect("bind relay");
+    let relay_addr = server.local_addr().expect("relay addr");
+    let stop = server.stop_handle();
+    let handle = thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    // Wait briefly so the background egress probe records >= 1 TCP connect RTT
+    thread::sleep(Duration::from_millis(80));
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let sid = 0x6600_5544u32;
+
+    let hello = HelloReqPayload {
+        profile_id: 0,
+        routing_mode: 0,
+        fec_policy: 0,
+        reserved: 0,
+        mtu: 1280,
+        link_hint_mbps_x10: 500,
+    }
+    .pack();
+    let hello_hdr = WireHeader {
+        version: WIRE_VERSION,
+        msg_type: MsgType::HelloReq,
+        traffic_tier: TrafficTier::Game,
+        flags: 0,
+        session_id: sid,
+        sequence: 1,
+        payload_len: hello.len() as u16,
+        pacer_q8: 255,
+        fec_mode: 0,
+    };
+    client
+        .send_to(&hello_hdr.frame_bytes(&hello).unwrap(), relay_addr)
+        .expect("send hello");
+    let mut buf = [0u8; 2048];
+    let (n, _) = client.recv_from(&mut buf).expect("recv hello ack");
+    let ack = HelloAckPayload::unpack(&buf[WIRE_HEADER_BYTES..n]).expect("unpack ack");
+    assert_ne!(
+        ack.relay_caps & RELAY_CAP_EGRESS_PROBE,
+        0,
+        "Relay must advertise RELAY_CAP_EGRESS_PROBE when egress_probe_target is set"
+    );
+
+    // Send PROBE_REQ and verify 28-byte PROBE_RESP carries non-zero egress_rtt_us
+    let probe_req = ProbeReqPayload {
+        client_tx_us: 777_111,
+        profile_id: 0,
+        reserved: 0,
+    }
+    .pack();
+    let probe_hdr = WireHeader {
+        version: WIRE_VERSION,
+        msg_type: MsgType::ProbeReq,
+        traffic_tier: TrafficTier::Game,
+        flags: 0,
+        session_id: sid,
+        sequence: 2,
+        payload_len: probe_req.len() as u16,
+        pacer_q8: 255,
+        fec_mode: 0,
+    };
+    let mut measured_egress = 0u32;
+    for attempt in 0..5 {
+        let mut hdr = probe_hdr;
+        hdr.sequence = 2 + attempt;
+        client
+            .send_to(&hdr.frame_bytes(&probe_req).unwrap(), relay_addr)
+            .expect("send probe");
+        let (pn, _) = client.recv_from(&mut buf).expect("recv probe resp");
+        let phdr = WireHeader::unpack(&buf[..pn]).expect("unpack hdr");
+        assert_eq!(phdr.payload_len as usize, ProbeRespPayload::EXTENDED_BYTES);
+        let resp = ProbeRespPayload::unpack(&buf[WIRE_HEADER_BYTES..pn]).expect("unpack resp");
+        assert_eq!(resp.echo_tx_us, 777_111);
+        if resp.egress_rtt_us > 0 {
+            measured_egress = resp.egress_rtt_us;
+            break;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        measured_egress > 0,
+        "Expected live second-leg egress_rtt_us > 0 from local TCP listener"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    mock_stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join server");
+    mock_handle.join().expect("join egress mock");
 }

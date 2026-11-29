@@ -20,6 +20,8 @@ fn print_usage() {
            --psk <SECRET>              Pre-shared auth key for ChaCha20-Poly1305 AEAD (or env JITER_PSK)\n\
            --max-link-mbps <FLOAT>     Default downlink pacing budget in Mbps (default: 50.0)\n\
            --session-timeout-secs <N>  Idle RAM session TTL in seconds (default: 60)\n\
+           --egress-probe-target <IP:PORT|off>\n\
+                                       Second-leg egress probe target (default: 1.1.1.1:443)\n\
            --help                      Show this help message"
     );
 }
@@ -90,6 +92,20 @@ fn parse_args() -> Result<RelayConfig, String> {
                 cfg.session_timeout_secs = val
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --session-timeout-secs '{val}': {e}"))?;
+            }
+            "--egress-probe-target" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--egress-probe-target requires <IP:PORT> or off")?;
+                if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("none") {
+                    cfg.egress_probe_target = None;
+                } else {
+                    cfg.egress_probe_target = Some(
+                        val.parse::<SocketAddr>()
+                            .map_err(|e| format!("invalid --egress-probe-target '{val}': {e}"))?,
+                    );
+                }
             }
             other => return Err(format!("unknown argument: {other}")),
         }

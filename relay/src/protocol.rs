@@ -19,6 +19,7 @@ pub const RELAY_CAP_PACER_3TIER: u16 = 1 << 1;
 pub const RELAY_CAP_FORWARD_UDP: u16 = 1 << 2;
 pub const RELAY_CAP_AEAD_CHACHA20: u16 = 1 << 3;
 pub const RELAY_CAP_TUN_NAT: u16 = 1 << 4;
+pub const RELAY_CAP_EGRESS_PROBE: u16 = 1 << 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -203,10 +204,14 @@ pub struct ProbeRespPayload {
     pub relay_fec_recovered: u32,
     pub relay_pacer_q8: u16,
     pub relay_fec_mode: u16,
+    /// Stage 6.6 (Patch 5): Relay-measured second-leg egress RTT (`VPS -> 1.1.1.1:443`) in µs.
+    /// Zero when unmeasured or decoded from a legacy 24-byte `PROBE_RESP`.
+    pub egress_rtt_us: u32,
 }
 
 impl ProbeRespPayload {
     pub const BYTES: usize = 24;
+    pub const EXTENDED_BYTES: usize = 28;
 
     pub fn pack(&self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
@@ -219,10 +224,22 @@ impl ProbeRespPayload {
         out
     }
 
+    pub fn pack_extended(&self) -> [u8; Self::EXTENDED_BYTES] {
+        let mut out = [0u8; Self::EXTENDED_BYTES];
+        out[0..Self::BYTES].copy_from_slice(&self.pack());
+        out[24..28].copy_from_slice(&self.egress_rtt_us.to_be_bytes());
+        out
+    }
+
     pub fn unpack(buf: &[u8]) -> Option<Self> {
         if buf.len() < Self::BYTES {
             return None;
         }
+        let egress_rtt_us = if buf.len() >= Self::EXTENDED_BYTES {
+            u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]])
+        } else {
+            0
+        };
         Some(Self {
             echo_tx_us: u64::from_be_bytes([
                 buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
@@ -232,6 +249,7 @@ impl ProbeRespPayload {
             relay_fec_recovered: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
             relay_pacer_q8: u16::from_be_bytes([buf[20], buf[21]]),
             relay_fec_mode: u16::from_be_bytes([buf[22], buf[23]]),
+            egress_rtt_us,
         })
     }
 }
