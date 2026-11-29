@@ -134,6 +134,13 @@ test("standalone HTTP server serves health and bootstrap over real TCP", async (
     assert.equal(bootJson.nodes[0].host, "127.0.0.1");
     assert.equal(bootJson.nodes[0].region, "JKT-1");
     assert.equal(bootJson.nodes[0].psk, "live-test-psk");
+
+    const privacyRes = await fetch(`http://127.0.0.1:${port}/privacy`);
+    assert.equal(privacyRes.status, 200);
+    assert.match(privacyRes.headers.get("content-type") || "", /text\/html/);
+    const privacyHtml = await privacyRes.text();
+    assert.match(privacyHtml, /Zero-Log Architecture/);
+    assert.match(privacyHtml, /VpnService/);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

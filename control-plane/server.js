@@ -5,8 +5,9 @@ const {
   SlidingRateLimiter,
   handleBootstrapRequest,
 } = require("./lib/bootstrap-core");
+const { PRIVACY_POLICY_HTML } = require("./lib/privacy-html");
 
-const SERVICE_VERSION = "0.7.0";
+const SERVICE_VERSION = "1.0.0";
 
 function readJsonBody(req, maxBytes = 16 * 1024) {
   // Support platforms (such as Vercel Node serverless runtime) that pre-parse req.body
@@ -53,6 +54,14 @@ function createRequestHandler(env = process.env) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.setHeader("Cache-Control", "no-store, max-age=0");
     res.setHeader("X-Content-Type-Options", "nosniff");
+
+    if ((urlPath === "/privacy" || urlPath === "/privacy-policy") && req.method === "GET") {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.statusCode = 200;
+      res.end(PRIVACY_POLICY_HTML);
+      return;
+    }
 
     if ((urlPath === "/" || urlPath === "/api/v1/health") && req.method === "GET") {
       res.statusCode = 200;

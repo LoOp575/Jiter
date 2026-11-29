@@ -11,14 +11,21 @@ android {
         applicationId = "com.jiter.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.6-stage6-smart-hybrid"
+        versionCode = 12
+        versionName = "1.0.0"
 
-        val defaultControlUrl = (project.findProperty("jiterControlPlaneUrl") as String?)
+        val defaultControlUrl = (
+            (project.findProperty("jiterControlPlaneUrl") as String?)
+                ?: System.getenv("JITER_CONTROL_PLANE_URL")
+            )
             ?.trim()
             ?.replace("\"", "")
+            ?.takeIf { it.isNotEmpty() }
             ?: "https://jiter-control-plane-two.vercel.app"
-        val defaultControlKey = (project.findProperty("jiterControlPlaneAppKey") as String?)
+        val defaultControlKey = (
+            (project.findProperty("jiterControlPlaneAppKey") as String?)
+                ?: System.getenv("JITER_CONTROL_PLANE_APP_KEY")
+            )
             ?.trim()
             ?.replace("\"", "")
             ?: ""
@@ -29,6 +36,33 @@ android {
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystorePath = (
+                (project.findProperty("jiterKeystorePath") as String?)
+                    ?: System.getenv("JITER_KEYSTORE_PATH")
+                )?.trim()
+            if (!keystorePath.isNullOrEmpty() && file(keystorePath).exists()) {
+                storeFile = file(keystorePath)
+                storePassword = (
+                    (project.findProperty("jiterKeystorePassword") as String?)
+                        ?: System.getenv("JITER_KEYSTORE_PASSWORD")
+                    )?.trim() ?: ""
+                keyAlias = (
+                    (project.findProperty("jiterKeyAlias") as String?)
+                        ?: System.getenv("JITER_KEY_ALIAS")
+                    )?.trim() ?: ""
+                keyPassword = (
+                    (project.findProperty("jiterKeyPassword") as String?)
+                        ?: System.getenv("JITER_KEY_PASSWORD")
+                    )?.trim() ?: ""
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
     }
 
@@ -43,6 +77,10 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null) {
+                signingConfig = relSigning
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

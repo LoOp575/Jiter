@@ -126,14 +126,17 @@ jobs:
           fi
           cat /tmp/gradle-test.log
 
-      - name: Assemble Debug APK (linking C + C++ + Rust into libjiter_native.so)
+      - name: Assemble Debug & R8-Minified Release APKs (linking C + C++ + Rust into libjiter_native.so)
         working-directory: android
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug assembleRelease --stacktrace
 
-      - name: Verify APK size & bundled libjiter_native.so
+      - name: Verify APK sizes & bundled libjiter_native.so
         run: |
           ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+          RELEASE_APK="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
+          ls -lh "${RELEASE_APK}"
           unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep libjiter_native.so
+          unzip -l "${RELEASE_APK}" | grep libjiter_native.so
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
