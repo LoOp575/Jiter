@@ -362,18 +362,21 @@ fn stage4_crypto_golden_vector_and_replay_window() {
         .decrypt_and_check_replay(session_id, 7, &aad_hdr, &ct)
         .is_none());
 
-    // Direct ReplayWindow edge cases
+    // Direct ReplayWindow edge cases (Stage 6.5: 2048-packet WireGuard / RFC 6479 window)
     let mut rw = ReplayWindow::new();
     assert!(!rw.would_accept(0));
     assert!(rw.would_accept(10));
     rw.mark_accepted(10);
     assert!(!rw.would_accept(10));
-    assert!(rw.would_accept(5)); // out-of-order within 64 window
+    assert!(rw.would_accept(5)); // out-of-order within window
     rw.mark_accepted(5);
     assert!(!rw.would_accept(5));
     rw.mark_accepted(100);
-    assert!(!rw.would_accept(36)); // 100 - 36 == 64 -> too old
-    assert!(rw.would_accept(37)); // 100 - 37 == 63 -> still inside window
+    assert!(rw.would_accept(36)); // 100 - 36 == 64 -> accepted under 2048 window (fixes jitter drops)
+    assert!(rw.would_accept(37));
+    rw.mark_accepted(2_100);
+    assert!(!rw.would_accept(52)); // 2100 - 52 == 2048 -> too old
+    assert!(rw.would_accept(53)); // 2100 - 53 == 2047 -> inside 2048 window
 }
 
 #[test]
@@ -817,4 +820,45 @@ fn stage64_poll_event_loop_handles_200_packet_burst_without_drops() {
 
     stop.store(true, Ordering::Relaxed);
     handle.join().expect("join server");
+}
+
+#[test]
+fn stage65_in_place_aead_zero_alloc_and_out_of_order_500_packets() {
+    let psk_key = derive_psk_key("jiter-stage65-in-place");
+    let ecdh = [0x33u8; 32];
+    let c_nonce = [0x11u8; 16];
+    let s_nonce = [0x22u8; 16];
+    let sid = 0xCAFE_BABEu32;
+    let keys = derive_session_keys(&ecdh, &psk_key, &c_nonce, &s_nonce, sid);
+    let client = SessionCipher::for_client(&keys);
+    let mut server = SessionCipher::for_server(&keys);
+
+    // Send seq 500 first, then deliver seq 1..499 out-of-order (would all be dropped under 64-pkt window!)
+    let mut ct_buf = [0u8; 2048];
+    let mut pt_buf = [0u8; 2048];
+    let aad = [0xABu8; 16];
+
+    let msg500 = b"HIGH_SEQ_PACKET_500";
+    let n500 = client
+        .encrypt_into(sid, 500, &aad, msg500, &mut ct_buf)
+        .expect("enc 500");
+    let p500 = server
+        .decrypt_into_and_check_replay(sid, 500, &aad, &ct_buf[..n500], &mut pt_buf)
+        .expect("dec 500");
+    assert_eq!(&pt_buf[..p500], msg500);
+
+    for seq in (1..=499u32).rev() {
+        let msg = seq.to_be_bytes();
+        let n = client
+            .encrypt_into(sid, seq, &aad, &msg, &mut ct_buf)
+            .expect("enc ooo");
+        let p = server
+            .decrypt_into_and_check_replay(sid, seq, &aad, &ct_buf[..n], &mut pt_buf)
+            .expect("dec ooo within 2048 window");
+        assert_eq!(&pt_buf[..p], &msg);
+        // Replay of the same seq must still be rejected
+        assert!(server
+            .decrypt_into_and_check_replay(sid, seq, &aad, &ct_buf[..n], &mut pt_buf)
+            .is_none());
+    }
 }

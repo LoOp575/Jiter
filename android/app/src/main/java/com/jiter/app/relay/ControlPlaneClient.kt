@@ -47,8 +47,9 @@ data class BootstrapResult(
  */
 object ControlPlaneClient {
 
-    private const val CONNECT_TIMEOUT_MS = 2_500
-    private const val READ_TIMEOUT_MS = 3_000
+    private const val CONNECT_TIMEOUT_MS = 4_000
+    private const val READ_TIMEOUT_MS = 5_000
+    private const val MAX_ATTEMPTS = 2
 
     fun bootstrap(
         baseUrl: String,
@@ -65,46 +66,57 @@ object ControlPlaneClient {
             "$cleanBase/api/v1/session/bootstrap"
         }
 
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("Accept", "application/json")
-                if (appKey.isNotBlank()) {
-                    setRequestProperty("X-Jiter-App-Key", appKey.trim())
+        val reqJson = buildString {
+            append('{')
+            append("\"appVersion\":\"").append(escapeJson(appVersion)).append("\",")
+            append("\"preferredRegion\":\"").append(escapeJson(preferredRegion)).append("\",")
+            append("\"networkType\":\"").append(escapeJson(networkType)).append("\"")
+            append('}')
+        }
+
+        for (attempt in 1..MAX_ATTEMPTS) {
+            var conn: HttpURLConnection? = null
+            val parsed = try {
+                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("Accept", "application/json")
+                    if (appKey.isNotBlank()) {
+                        setRequestProperty("X-Jiter-App-Key", appKey.trim())
+                    }
+                }
+
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(reqJson)
+                    writer.flush()
+                }
+
+                if (conn.responseCode !in 200..299) {
+                    null
+                } else {
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
+                        it.readText()
+                    }
+                    parseBootstrapJson(body)
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
+            }
+            if (parsed != null) return parsed
+            if (attempt < MAX_ATTEMPTS) {
+                try {
+                    Thread.sleep(250L)
+                } catch (_: InterruptedException) {
+                    return null
                 }
             }
-
-            val reqJson = buildString {
-                append('{')
-                append("\"appVersion\":\"").append(escapeJson(appVersion)).append("\",")
-                append("\"preferredRegion\":\"").append(escapeJson(preferredRegion)).append("\",")
-                append("\"networkType\":\"").append(escapeJson(networkType)).append("\"")
-                append('}')
-            }
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(reqJson)
-                writer.flush()
-            }
-
-            if (conn.responseCode !in 200..299) {
-                return null
-            }
-
-            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
-                it.readText()
-            }
-            parseBootstrapJson(body)
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
         }
+        return null
     }
 
     internal fun parseBootstrapJson(rawJson: String): BootstrapResult? {

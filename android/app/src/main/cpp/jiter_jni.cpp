@@ -726,4 +726,241 @@ Java_com_jiter_app_local_LocalTcpNativeBridge_nativeGetStats(
 #endif
 }
 
+/* ============================================================================
+ * Stage 6.5: Native Rust ChaCha20-Poly1305 AEAD + 2048-pkt Anti-Replay Window
+ * ============================================================================ */
+
+#if JITER_HAS_RUST_MATH
+static JiterAeadHandle* aead_from_handle(jlong ptr) {
+    if (ptr == 0) return nullptr;
+    return reinterpret_cast<JiterAeadHandle*>(static_cast<uintptr_t>(ptr));
+}
+#endif
+
+JNIEXPORT jboolean JNICALL
+Java_com_jiter_app_relay_NativeAeadBridge_nativeIsSupported(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+#if JITER_HAS_RUST_MATH
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_jiter_app_relay_NativeAeadBridge_nativeCreate(
+    JNIEnv* env,
+    jclass clazz,
+    jbyteArray tx_key_arr,
+    jbyteArray rx_key_arr,
+    jbyteArray tx_iv_arr,
+    jbyteArray rx_iv_arr
+) {
+    (void)clazz;
+#if JITER_HAS_RUST_MATH
+    if (tx_key_arr == nullptr || rx_key_arr == nullptr ||
+        tx_iv_arr == nullptr || rx_iv_arr == nullptr) {
+        return 0;
+    }
+    if (env->GetArrayLength(tx_key_arr) < 32 || env->GetArrayLength(rx_key_arr) < 32 ||
+        env->GetArrayLength(tx_iv_arr) < 4 || env->GetArrayLength(rx_iv_arr) < 4) {
+        return 0;
+    }
+    uint8_t tx_key[32];
+    uint8_t rx_key[32];
+    uint8_t tx_iv[4];
+    uint8_t rx_iv[4];
+    env->GetByteArrayRegion(tx_key_arr, 0, 32, reinterpret_cast<jbyte*>(tx_key));
+    env->GetByteArrayRegion(rx_key_arr, 0, 32, reinterpret_cast<jbyte*>(rx_key));
+    env->GetByteArrayRegion(tx_iv_arr, 0, 4, reinterpret_cast<jbyte*>(tx_iv));
+    env->GetByteArrayRegion(rx_iv_arr, 0, 4, reinterpret_cast<jbyte*>(rx_iv));
+    JiterAeadHandle* h = jiter_aead_create(tx_key, rx_key, tx_iv, rx_iv);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(h));
+#else
+    (void)env;
+    (void)tx_key_arr;
+    (void)rx_key_arr;
+    (void)tx_iv_arr;
+    (void)rx_iv_arr;
+    return 0;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_jiter_app_relay_NativeAeadBridge_nativeDestroy(
+    JNIEnv* env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)env;
+    (void)clazz;
+#if JITER_HAS_RUST_MATH
+    JiterAeadHandle* h = aead_from_handle(handle);
+    if (h != nullptr) {
+        jiter_aead_destroy(h);
+    }
+#else
+    (void)handle;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_jiter_app_relay_NativeAeadBridge_nativeEncryptInto(
+    JNIEnv* env,
+    jclass clazz,
+    jlong handle,
+    jint session_id,
+    jint sequence,
+    jbyteArray aad_arr,
+    jint aad_off,
+    jint aad_len,
+    jbyteArray plain_arr,
+    jint plain_off,
+    jint plain_len,
+    jbyteArray out_arr,
+    jint out_off
+) {
+    (void)clazz;
+#if JITER_HAS_RUST_MATH
+    JiterAeadHandle* h = aead_from_handle(handle);
+    if (h == nullptr || aad_arr == nullptr || plain_arr == nullptr || out_arr == nullptr) {
+        return -1;
+    }
+    if (aad_off < 0 || aad_len < 0 || aad_len > 64 ||
+        plain_off < 0 || plain_len < 0 || plain_len > 2000 ||
+        out_off < 0) {
+        return -1;
+    }
+    const jsize aad_cap = env->GetArrayLength(aad_arr);
+    const jsize plain_cap = env->GetArrayLength(plain_arr);
+    const jsize out_cap = env->GetArrayLength(out_arr);
+    if (aad_off + aad_len > aad_cap ||
+        plain_off + plain_len > plain_cap ||
+        out_off + plain_len + 16 > out_cap) {
+        return -1;
+    }
+    uint8_t aad_buf[64];
+    uint8_t plain_buf[2048];
+    uint8_t out_buf[2048];
+    if (aad_len > 0) {
+        env->GetByteArrayRegion(aad_arr, aad_off, aad_len, reinterpret_cast<jbyte*>(aad_buf));
+    }
+    if (plain_len > 0) {
+        env->GetByteArrayRegion(plain_arr, plain_off, plain_len, reinterpret_cast<jbyte*>(plain_buf));
+    }
+    const int32_t written = jiter_aead_encrypt(
+        h,
+        static_cast<uint32_t>(session_id),
+        static_cast<uint32_t>(sequence),
+        aad_buf,
+        static_cast<size_t>(aad_len),
+        plain_buf,
+        static_cast<size_t>(plain_len),
+        out_buf,
+        sizeof(out_buf)
+    );
+    if (written <= 0 || out_off + written > out_cap) {
+        return -1;
+    }
+    env->SetByteArrayRegion(out_arr, out_off, written, reinterpret_cast<const jbyte*>(out_buf));
+    return static_cast<jint>(written);
+#else
+    (void)env;
+    (void)handle;
+    (void)session_id;
+    (void)sequence;
+    (void)aad_arr;
+    (void)aad_off;
+    (void)aad_len;
+    (void)plain_arr;
+    (void)plain_off;
+    (void)plain_len;
+    (void)out_arr;
+    (void)out_off;
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_jiter_app_relay_NativeAeadBridge_nativeDecryptInto(
+    JNIEnv* env,
+    jclass clazz,
+    jlong handle,
+    jint session_id,
+    jint sequence,
+    jbyteArray aad_arr,
+    jint aad_off,
+    jint aad_len,
+    jbyteArray ct_arr,
+    jint ct_off,
+    jint ct_len,
+    jbyteArray out_arr,
+    jint out_off
+) {
+    (void)clazz;
+#if JITER_HAS_RUST_MATH
+    JiterAeadHandle* h = aead_from_handle(handle);
+    if (h == nullptr || aad_arr == nullptr || ct_arr == nullptr || out_arr == nullptr) {
+        return -1;
+    }
+    if (aad_off < 0 || aad_len < 0 || aad_len > 64 ||
+        ct_off < 0 || ct_len < 16 || ct_len > 2048 ||
+        out_off < 0) {
+        return -1;
+    }
+    const jsize aad_cap = env->GetArrayLength(aad_arr);
+    const jsize ct_cap = env->GetArrayLength(ct_arr);
+    const jsize out_cap = env->GetArrayLength(out_arr);
+    const jint plain_expected = ct_len - 16;
+    if (aad_off + aad_len > aad_cap ||
+        ct_off + ct_len > ct_cap ||
+        out_off + plain_expected > out_cap) {
+        return -1;
+    }
+    uint8_t aad_buf[64];
+    uint8_t ct_buf[2048];
+    uint8_t out_buf[2048];
+    if (aad_len > 0) {
+        env->GetByteArrayRegion(aad_arr, aad_off, aad_len, reinterpret_cast<jbyte*>(aad_buf));
+    }
+    env->GetByteArrayRegion(ct_arr, ct_off, ct_len, reinterpret_cast<jbyte*>(ct_buf));
+    const int32_t written = jiter_aead_decrypt(
+        h,
+        static_cast<uint32_t>(session_id),
+        static_cast<uint32_t>(sequence),
+        aad_buf,
+        static_cast<size_t>(aad_len),
+        ct_buf,
+        static_cast<size_t>(ct_len),
+        out_buf,
+        sizeof(out_buf)
+    );
+    if (written < 0 || out_off + written > out_cap) {
+        return -1;
+    }
+    if (written > 0) {
+        env->SetByteArrayRegion(out_arr, out_off, written, reinterpret_cast<const jbyte*>(out_buf));
+    }
+    return static_cast<jint>(written);
+#else
+    (void)env;
+    (void)handle;
+    (void)session_id;
+    (void)sequence;
+    (void)aad_arr;
+    (void)aad_off;
+    (void)aad_len;
+    (void)ct_arr;
+    (void)ct_off;
+    (void)ct_len;
+    (void)out_arr;
+    (void)out_off;
+    return -1;
+#endif
+}
+
 } // extern "C"

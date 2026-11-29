@@ -126,6 +126,15 @@ class JiterVpnService : VpnService() {
     @Volatile
     private var currentBgPacerRatio: Double = 1.0
 
+    @Volatile
+    private var relayConnectDiag: String? = null
+
+    // Single-threaded accumulators owned exclusively by `jiter-relay-rx` to batch downlink
+    // activity updates (cuts SystemClock + TrafficAutoProfileDetector lock overhead 16x).
+    private var rxStatBatchCount: Int = 0
+    private val rxStatTcpBytesByTier = IntArray(3)
+    private val rxStatUdpBytesByTier = IntArray(3)
+
     override fun onCreate() {
         super.onCreate()
         activeConfig = BackendConfigStore.ensureLoaded(this)
@@ -140,8 +149,12 @@ class JiterVpnService : VpnService() {
         trafficAutoProfileDetector = TrafficAutoProfileDetector()
         relayClient = RelayTunnelClient(
             onDownlinkPacket = { payload ->
-                recordRelayDownlinkActivity(payload, payload.size)
-                writeDownlinkPacketToTun(payload, payload.size)
+                writeDownlinkPacketToTun(payload, 0, payload.size)
+                recordRelayDownlinkActivityBatched(payload, 0, payload.size)
+            },
+            onDownlinkPacketSlice = { buf, off, len ->
+                writeDownlinkPacketToTun(buf, off, len)
+                recordRelayDownlinkActivityBatched(buf, off, len)
             },
         )
         localShaper = LocalTrafficShaper(
@@ -221,16 +234,27 @@ class JiterVpnService : VpnService() {
         val prevPref = activeConfig.enginePreference
         val prevProbeHost = activeConfig.probeHost
         val prevProbePort = activeConfig.probePort
+        val prevScope = activeConfig.tunnelScope
         val relayChanged = activeConfig.relayHost != newConfig.relayHost ||
             activeConfig.relayPort != newConfig.relayPort ||
             activeConfig.relayPsk != newConfig.relayPsk ||
-            activeConfig.controlPlaneUrl != newConfig.controlPlaneUrl
+            activeConfig.controlPlaneUrl != newConfig.controlPlaneUrl ||
+            activeConfig.controlPlaneAppKey != newConfig.controlPlaneAppKey
 
         activeConfig = newConfig
         networkMonitor.updateProbeEndpoint(newConfig.probeHost, newConfig.probePort)
 
-        if (relayChanged && !localShaperActive) {
-            relayReconnectNeeded.set(true)
+        // If the user changed tunnel scope (e.g. Hybrid -> Full TUN / Local Shaper) or relay
+        // endpoint while VPN is active, hot-restart on Dispatchers.IO so the live tunnel
+        // immediately matches Config without blocking the main thread or dropping FGS.
+        if (isRunning && (prevScope != newConfig.tunnelScope || relayChanged)) {
+            val savedOverride = manualProfileOverride
+            serviceScope.launch {
+                stopSessionInternal(callStopSelf = false, keepForeground = true)
+                manualProfileOverride = savedOverride
+                startSessionIdempotent()
+            }
+            return
         }
 
         val engineLabel = synchronized(engineLock) {
@@ -273,6 +297,10 @@ class JiterVpnService : VpnService() {
         fullInternetTunnelActive = false
         localShaperActive = false
         controlPlaneActive = false
+        relayConnectDiag = null
+        rxStatBatchCount = 0
+        rxStatTcpBytesByTier.fill(0)
+        rxStatUdpBytesByTier.fill(0)
         activeTunnelIp = DEFAULT_TUN_IPV4
         localTunTxCount.set(0L)
         synchronized(rttHistoryLock) { rttHistoryWindow.clear() }
@@ -344,6 +372,7 @@ class JiterVpnService : VpnService() {
                         activeConfig = candidateCfg
                         networkMonitor.updateProbeEndpoint(cfg.probeHost, cfg.probePort)
                         controlPlaneActive = true
+                        relayConnectDiag = null
                         relayReconnectNeeded.set(false)
                         if (relayClient.isEncrypted &&
                             (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL ||
@@ -357,9 +386,13 @@ class JiterVpnService : VpnService() {
                     }
                 }
                 if (!relayClient.isConnected) {
+                    val firstNode = boot.nodes.first().id
+                    val why = relayClient.lastFailureReason ?: "handshake failed"
+                    relayConnectDiag = "CP=OK($firstNode): $why"
                     startupNote = "Relay nodes busy · smart local shaper active"
                 }
             } else {
+                relayConnectDiag = if (boot == null) "CP timeout/unreachable" else "CP empty nodes"
                 startupNote = "Auto server standby · smart local shaper active"
             }
         } else if (allowRelayAttempt && cfg.hasCustomRelay() && cfg.hasRelayPsk()) {
@@ -376,15 +409,18 @@ class JiterVpnService : VpnService() {
             )
             relayReconnectNeeded.set(false)
             if (connected && relayClient.isEncrypted) {
+                relayConnectDiag = null
                 tunMode = ActiveTunMode.FULL_AEAD_RELAY
                 tunnelIp = relayClient.assignedIpv4 ?: DEFAULT_TUN_IPV4
                 tunnelMtu = relayClient.acceptedMtu
             } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL &&
                 cfg.failurePolicy == FailurePolicy.FAIL_CLOSED
             ) {
+                relayConnectDiag = relayClient.lastFailureReason ?: "handshake failed"
                 tunMode = ActiveTunMode.FULL_AEAD_RELAY
                 startupNote = "Relay handshake failed · Fail-Closed lockdown active"
             } else {
+                relayConnectDiag = relayClient.lastFailureReason ?: "relay unreachable"
                 startupNote = "Relay unreachable · smart local shaper fallback"
             }
         } else if (cfg.tunnelScope == TunnelScope.FULL_INTERNET_TUNNEL) {
@@ -454,6 +490,8 @@ class JiterVpnService : VpnService() {
             localShaperActive = localShaperActive,
             relayConnected = relayClient.isConnected,
             relayEncrypted = relayClient.isEncrypted,
+            relayNativeAead = relayClient.isNativeAeadActive,
+            relayConnectDiag = relayConnectDiag,
             fullInternetTunnelActive = fullInternetTunnelActive,
             assignedTunnelIp = tunnelIp,
             relayRegion = relayClient.stats().region,
@@ -731,14 +769,16 @@ class JiterVpnService : VpnService() {
         }
     }
 
-    private fun recordRelayDownlinkActivity(payload: ByteArray, length: Int) {
-        if (length < 20 || length > payload.size) return
-        val version = (payload[0].toInt() ushr 4) and 0x0F
-        val ihl = (payload[0].toInt() and 0x0F) * 4
+    private fun recordRelayDownlinkActivityBatched(payload: ByteArray, offset: Int, length: Int) {
+        if (length < 20 || offset < 0 || offset + length > payload.size) return
+        val b0 = payload[offset].toInt()
+        val version = (b0 ushr 4) and 0x0F
+        val ihl = (b0 and 0x0F) * 4
         if (version != 4 || ihl < 20 || ihl > length) return
-        val proto = payload[9].toInt() and 0xFF
+        val proto = payload[offset + 9].toInt() and 0xFF
         val srcPort = if ((proto == 6 || proto == 17) && ihl + 2 <= length) {
-            ((payload[ihl].toInt() and 0xFF) shl 8) or (payload[ihl + 1].toInt() and 0xFF)
+            ((payload[offset + ihl].toInt() and 0xFF) shl 8) or
+                (payload[offset + ihl + 1].toInt() and 0xFF)
         } else {
             0
         }
@@ -751,12 +791,38 @@ class JiterVpnService : VpnService() {
             proto == 6 && (srcPort == 443 || srcPort == 80) -> RelayProtocol.TIER_STREAMING
             else -> RelayProtocol.TIER_BACKGROUND
         }
-        trafficAutoProfileDetector.recordDownlinkBytes(
-            tier = tier,
-            byteLength = length,
-            isUdp = isUdp,
-            nowMs = SystemClock.elapsedRealtime(),
-        )
+        if (isUdp) {
+            rxStatUdpBytesByTier[tier] += length
+        } else {
+            rxStatTcpBytesByTier[tier] += length
+        }
+        rxStatBatchCount += 1
+        if (rxStatBatchCount >= DOWNLINK_STAT_BATCH_PACKETS) {
+            rxStatBatchCount = 0
+            val nowMs = SystemClock.elapsedRealtime()
+            for (t in 0..2) {
+                val tcpBytes = rxStatTcpBytesByTier[t]
+                if (tcpBytes > 0) {
+                    rxStatTcpBytesByTier[t] = 0
+                    trafficAutoProfileDetector.recordDownlinkBytes(
+                        tier = t,
+                        byteLength = tcpBytes,
+                        isUdp = false,
+                        nowMs = nowMs,
+                    )
+                }
+                val udpBytes = rxStatUdpBytesByTier[t]
+                if (udpBytes > 0) {
+                    rxStatUdpBytesByTier[t] = 0
+                    trafficAutoProfileDetector.recordDownlinkBytes(
+                        tier = t,
+                        byteLength = udpBytes,
+                        isUdp = true,
+                        nowMs = nowMs,
+                    )
+                }
+            }
+        }
     }
 
     private fun recordPacketActivity(
@@ -804,10 +870,14 @@ class JiterVpnService : VpnService() {
     }
 
     private fun writeDownlinkPacketToTun(payload: ByteArray, length: Int) {
-        if (!isRunning || length <= 0 || length > payload.size) return
+        writeDownlinkPacketToTun(payload, 0, length)
+    }
+
+    private fun writeDownlinkPacketToTun(payload: ByteArray, offset: Int, length: Int) {
+        if (!isRunning || length <= 0 || offset < 0 || offset + length > payload.size) return
         synchronized(tunWriteLock) {
             try {
-                tunOutStream?.write(payload, 0, length)
+                tunOutStream?.write(payload, offset, length)
             } catch (_: Exception) {
                 // Ignore write failure during teardown
             }
@@ -1074,6 +1144,8 @@ class JiterVpnService : VpnService() {
                 localPacedBytes = localStats.pacedBackgroundBytes,
                 relayConnected = relayStats.connected,
                 relayEncrypted = relayStats.encrypted,
+                relayNativeAead = relayClient.isNativeAeadActive,
+                relayConnectDiag = if (relayStats.connected) null else relayConnectDiag,
                 fullInternetTunnelActive = fullInternetTunnelActive,
                 assignedTunnelIp = if (fullInternetTunnelActive) activeTunnelIp else relayStats.assignedIpv4,
                 relayRegion = relayStats.region,
@@ -1159,11 +1231,12 @@ class JiterVpnService : VpnService() {
         stopSessionInternal(callStopSelf = true)
     }
 
-    private fun stopSessionInternal(callStopSelf: Boolean) {
+    private fun stopSessionInternal(callStopSelf: Boolean, keepForeground: Boolean = false) {
         isRunning = false
         fullInternetTunnelActive = false
         localShaperActive = false
         controlPlaneActive = false
+        relayConnectDiag = null
         sessionJob?.cancel()
         sessionJob = null
         networkMonitor.stopObservingNetwork()
@@ -1201,9 +1274,11 @@ class JiterVpnService : VpnService() {
         }
         manualProfileOverride = null
 
-        SessionStore.clear()
-        statusNotification.cancel()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (!keepForeground) {
+            SessionStore.clear()
+            statusNotification.cancel()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
 
         if (callStopSelf) {
             stopSelf()
@@ -1218,6 +1293,7 @@ class JiterVpnService : VpnService() {
         const val EXTRA_PROFILE_NAME = "extra_profile_name"
         private const val DEFAULT_TUN_IPV4 = "10.77.0.2"
         private const val LOCAL_SHAPER_MTU = 1500
+        private const val DOWNLINK_STAT_BATCH_PACKETS = 16
         private const val STARTUP_WARMUP_EXTRA_PROBES = 2
         private const val STARTUP_WARMUP_INTERVAL_MS = 150L
         private const val SCREEN_OFF_WAKE_CHECK_MS = 1_000L

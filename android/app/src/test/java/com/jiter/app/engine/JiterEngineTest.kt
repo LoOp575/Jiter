@@ -699,7 +699,7 @@ class JiterEngineTest {
         )
         assertTrue(RelayCrypto.constantTimeEquals(expectedAckTag, unpackedAck.authTag))
 
-        // ReplayWindow boundary cases
+        // ReplayWindow boundary cases (Stage 6.5: 2048-packet WireGuard / RFC 6479 window)
         val rw = ReplayWindow()
         assertFalse(rw.wouldAccept(0))
         assertTrue(rw.wouldAccept(10))
@@ -709,8 +709,11 @@ class JiterEngineTest {
         rw.markAccepted(5)
         assertFalse(rw.wouldAccept(5))
         rw.markAccepted(100)
-        assertFalse(rw.wouldAccept(36)) // 100 - 36 == 64 -> outside window
-        assertTrue(rw.wouldAccept(37))  // 100 - 37 == 63 -> inside window
+        assertTrue(rw.wouldAccept(36))  // 100 - 36 == 64 -> accepted under 2048 window (fixes jitter drops)
+        assertTrue(rw.wouldAccept(37))
+        rw.markAccepted(2_100)
+        assertFalse(rw.wouldAccept(52)) // 2100 - 52 == 2048 -> outside 2048 window
+        assertTrue(rw.wouldAccept(53))  // 2100 - 53 == 2047 -> inside 2048 window
     }
 
     @Test
@@ -1718,5 +1721,83 @@ class JiterEngineTest {
         // Synthetic non-IPv4 test payload -> FEC eligible
         val raw = "ENCRYPTED_GAME_FRAME_0".toByteArray(Charsets.UTF_8)
         assertTrue(RelayTunnelClient.isFecEligibleGamePacket(raw, raw.size))
+    }
+
+    @Test
+    fun stage65ZeroAllocEncryptDecryptIntoAndOutOfOrder500Packets() {
+        val pskKey = RelayCrypto.derivePskKey("jiter-stage65-zero-alloc")
+        val ecdhShared = ByteArray(32) { (it + 11).toByte() }
+        val cNonce = ByteArray(16) { 0x3C }
+        val sNonce = ByteArray(16) { 0x4D }
+        val sid = 0x4455_6677
+        val keys = RelayCrypto.deriveSessionKeys(ecdhShared, pskKey, cNonce, sNonce, sid)
+        val client = SessionCipher.forClient(keys)
+        val server = SessionCipher.forServer(keys)
+
+        val wireBuf = ByteArray(2048)
+        val plainOut = ByteArray(2048)
+
+        // Deliver seq=500 first, then seq=499..1 out of order (all must pass 2048-packet window!)
+        val msg500 = "PACKET_500_FIRST".toByteArray(Charsets.UTF_8)
+        RelayProtocol.packHeaderInto(
+            out = wireBuf,
+            off = 0,
+            msgType = RelayProtocol.MSG_DATA_PLAIN,
+            trafficTier = RelayProtocol.TIER_STREAMING,
+            flags = RelayProtocol.FLAG_ENCRYPTED,
+            sessionId = sid,
+            sequence = 500,
+            payloadLen = msg500.size + RelayCrypto.AEAD_TAG_BYTES,
+            pacerQ8 = 255,
+            fecMode = 0,
+        )
+        val ct500Len = client.encryptInto(
+            sid, 500, wireBuf, 0, RelayProtocol.WIRE_HEADER_BYTES,
+            msg500, 0, msg500.size, wireBuf, RelayProtocol.WIRE_HEADER_BYTES,
+        )
+        assertEquals(msg500.size + RelayCrypto.AEAD_TAG_BYTES, ct500Len)
+        val pt500Len = server.decryptIntoAndCheckReplay(
+            sid, 500, wireBuf, 0, RelayProtocol.WIRE_HEADER_BYTES,
+            wireBuf, RelayProtocol.WIRE_HEADER_BYTES, ct500Len, plainOut, 0,
+        )
+        assertEquals(msg500.size, pt500Len)
+        assertArrayEquals(msg500, plainOut.copyOf(pt500Len))
+
+        for (seq in 499 downTo 1) {
+            val payload = ByteArray(64) { idx -> ((seq + idx) and 0xFF).toByte() }
+            RelayProtocol.packHeaderInto(
+                out = wireBuf,
+                off = 0,
+                msgType = RelayProtocol.MSG_DATA_PLAIN,
+                trafficTier = RelayProtocol.TIER_STREAMING,
+                flags = RelayProtocol.FLAG_ENCRYPTED,
+                sessionId = sid,
+                sequence = seq,
+                payloadLen = payload.size + RelayCrypto.AEAD_TAG_BYTES,
+                pacerQ8 = 255,
+                fecMode = 0,
+            )
+            val ctLen = client.encryptInto(
+                sid, seq, wireBuf, 0, RelayProtocol.WIRE_HEADER_BYTES,
+                payload, 0, payload.size, wireBuf, RelayProtocol.WIRE_HEADER_BYTES,
+            )
+            assertEquals(payload.size + RelayCrypto.AEAD_TAG_BYTES, ctLen)
+            val ptLen = server.decryptIntoAndCheckReplay(
+                sid, seq, wireBuf, 0, RelayProtocol.WIRE_HEADER_BYTES,
+                wireBuf, RelayProtocol.WIRE_HEADER_BYTES, ctLen, plainOut, 0,
+            )
+            assertEquals("seq=$seq should pass 2048-pkt replay window", payload.size, ptLen)
+            assertArrayEquals(payload, plainOut.copyOf(ptLen))
+            // Exact duplicate must still be dropped
+            assertEquals(
+                -1,
+                server.decryptIntoAndCheckReplay(
+                    sid, seq, wireBuf, 0, RelayProtocol.WIRE_HEADER_BYTES,
+                    wireBuf, RelayProtocol.WIRE_HEADER_BYTES, ctLen, plainOut, 0,
+                ),
+            )
+        }
+        client.close()
+        server.close()
     }
 }
