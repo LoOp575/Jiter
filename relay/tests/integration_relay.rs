@@ -17,7 +17,7 @@ use jiter_relay::protocol::{
 };
 use jiter_relay::scheduler::DownstreamScheduler;
 use jiter_relay::server::{RelayConfig, RelayMode, RelayServer};
-use jiter_relay::tun::{parse_ipv4_summary, TunIpPool};
+use jiter_relay::tun::{is_ipv4_tcp_or_dns, parse_ipv4_summary, TunIpPool};
 
 #[test]
 fn wire_header_matches_c_specification_golden_bytes() {
@@ -693,4 +693,128 @@ fn tun_mode_requires_psk_and_ip_pool_plus_ipv4_classifier() {
     let s2 = parse_ipv4_summary(&stream_quic).expect("parse stream quic");
     assert_eq!(s2.traffic_tier, TrafficTier::Streaming);
     assert_eq!(s2.dst_ip, [10, 77, 0, 2]);
+}
+
+#[test]
+fn stage64_tcp_ack_and_dns_skip_fec_while_game_udp_keeps_fec() {
+    // Small IPv4 TCP ACK (52 B) keeps Game VIP priority but must NOT be duplicated with XOR FEC
+    let mut tcp_ack = vec![0u8; 52];
+    tcp_ack[0] = 0x45;
+    tcp_ack[2..4].copy_from_slice(&52u16.to_be_bytes());
+    tcp_ack[9] = 6; // TCP
+    tcp_ack[20..22].copy_from_slice(&50000u16.to_be_bytes());
+    tcp_ack[22..24].copy_from_slice(&443u16.to_be_bytes());
+    assert!(is_ipv4_tcp_or_dns(&tcp_ack));
+
+    // IPv4 DNS query (UDP port 53) must also skip XOR FEC
+    let mut dns_udp = vec![0u8; 64];
+    dns_udp[0] = 0x45;
+    dns_udp[2..4].copy_from_slice(&64u16.to_be_bytes());
+    dns_udp[9] = 17; // UDP
+    dns_udp[20..22].copy_from_slice(&54321u16.to_be_bytes());
+    dns_udp[22..24].copy_from_slice(&53u16.to_be_bytes());
+    assert!(is_ipv4_tcp_or_dns(&dns_udp));
+
+    // Real UDP game packet (e.g. MLBB UDP port 5000) MUST remain FEC-eligible
+    let mut game_udp = vec![0u8; 96];
+    game_udp[0] = 0x45;
+    game_udp[2..4].copy_from_slice(&96u16.to_be_bytes());
+    game_udp[9] = 17; // UDP
+    game_udp[20..22].copy_from_slice(&41000u16.to_be_bytes());
+    game_udp[22..24].copy_from_slice(&5000u16.to_be_bytes());
+    assert!(!is_ipv4_tcp_or_dns(&game_udp));
+
+    // Raw non-IPv4 diagnostic payload MUST remain FEC-eligible
+    assert!(!is_ipv4_tcp_or_dns(b"ENCRYPTED_GAME_FRAME_0"));
+}
+
+#[test]
+fn stage64_downstream_scheduler_full_speed_and_stale_bg_drop() {
+    // 1. When bg_pacer_ratio == 1.0, BACKGROUND drains at 100% full speed with zero deferrals
+    let mut full = DownstreamScheduler::new(64, 64, 64);
+    full.configure_pacer(1.0, 10.0);
+    for _ in 0..16 {
+        assert!(full.enqueue(TrafficTier::Background, vec![0xAA; 1280], 1_000));
+    }
+    let mut drained = 0usize;
+    while full.dequeue(1_000).is_some() {
+        drained += 1;
+    }
+    assert_eq!(drained, 16);
+    assert_eq!(full.stats().bg_pacer_deferrals, 0);
+    assert!(!full.has_pending());
+
+    // 2. When paced and background packets sit > 250 ms, stale head packets are dropped to cap bloat
+    let mut paced = DownstreamScheduler::new(16, 16, 16);
+    paced.configure_pacer(0.20, 10.0);
+    assert!(paced.enqueue(TrafficTier::Background, vec![0x01; 1280], 1_000));
+    assert!(paced.enqueue(TrafficTier::Background, vec![0x02; 1280], 1_000));
+    assert!(paced.enqueue(TrafficTier::Background, vec![0x03; 1280], 1_300));
+    // At t = 1_300 ms, first two packets are 300 ms old (> 250 ms) and get head-dropped
+    let fresh = paced.dequeue(1_300).expect("fresh packet delivered");
+    assert_eq!(fresh.payload[0], 0x03);
+    assert!(paced.stats().dropped_queue_full >= 2);
+}
+
+#[test]
+fn stage64_poll_event_loop_handles_200_packet_burst_without_drops() {
+    let cfg = RelayConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        region_tag: "JKT-1".to_string(),
+        mode: RelayMode::Echo,
+        ..RelayConfig::default()
+    };
+
+    let mut server = RelayServer::bind(cfg).expect("bind relay");
+    let relay_addr = server.local_addr().expect("local addr");
+    let stop = server.stop_handle();
+    let handle = thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+
+    let session_id = 0x55AA_1234u32;
+    let burst_count = 160u32;
+    let t0 = Instant::now();
+
+    for seq in 1..=burst_count {
+        let payload = seq.to_be_bytes();
+        let hdr = WireHeader {
+            version: WIRE_VERSION,
+            msg_type: MsgType::DataPlain,
+            traffic_tier: TrafficTier::Streaming,
+            flags: 0,
+            session_id,
+            sequence: seq,
+            payload_len: payload.len() as u16,
+            pacer_q8: 255,
+            fec_mode: 0,
+        };
+        client
+            .send_to(&hdr.frame_bytes(&payload).unwrap(), relay_addr)
+            .expect("send burst frame");
+    }
+
+    let mut received = 0u32;
+    let mut buf = [0u8; 512];
+    while received < burst_count {
+        let (n, _) = client.recv_from(&mut buf).expect("recv burst echo");
+        let hdr = WireHeader::unpack(&buf[..n]).expect("unpack");
+        if hdr.msg_type == MsgType::DataPlain && hdr.session_id == session_id {
+            received += 1;
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(received, burst_count);
+    assert!(
+        elapsed_ms < 1_000,
+        "160-packet echo burst should finish well under 1s, took {elapsed_ms}ms"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join server");
 }

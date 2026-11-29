@@ -1,5 +1,6 @@
 package com.jiter.app.relay
 
+import android.os.Process
 import com.jiter.app.config.BackendConfig
 import com.jiter.app.engine.BitwiseEwmaEstimator
 import com.jiter.app.engine.FecFrame
@@ -178,6 +179,12 @@ class RelayTunnelClient(
 
             val sock = DatagramSocket()
             sock.soTimeout = 250
+            try {
+                sock.receiveBufferSize = UDP_SOCKET_BUFFER_BYTES
+                sock.sendBufferSize = UDP_SOCKET_BUFFER_BYTES
+            } catch (_: Exception) {
+                // Best-effort OS buffer sizing
+            }
             socketProtector(sock)
 
             var sid = secureRandom.nextInt()
@@ -213,7 +220,7 @@ class RelayTunnelClient(
                 routingMode = config.routingMode.ordinal,
                 fecPolicy = config.fecPolicy.ordinal,
                 mtu = 1280,
-                linkHintMbpsX10 = 300,
+                linkHintMbpsX10 = 1000,
             )
 
             if (useEncryption) {
@@ -454,7 +461,10 @@ class RelayTunnelClient(
         val pacerQ8 = RelayProtocol.pacerRatioToQ8(bgPacerRatio)
         val wireFecMode = RelayProtocol.fecModeToWireByte(fecMode)
 
-        if (trafficTier == RelayProtocol.TIER_GAME && fecMode != FecMode.OFF) {
+        if (trafficTier == RelayProtocol.TIER_GAME &&
+            fecMode != FecMode.OFF &&
+            isFecEligibleGamePacket(rawIpv4, length)
+        ) {
             val frames: List<FecFrame> = synchronized(fecLock) {
                 if (activeUplinkFecMode != fecMode || uplinkFecEncoder == null) {
                     activeUplinkFecMode = fecMode
@@ -635,6 +645,11 @@ class RelayTunnelClient(
 
     private fun startReaderLoop(sock: DatagramSocket) {
         val thread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            } catch (_: Throwable) {
+                // Best-effort priority boost (no-op in JVM unit tests)
+            }
             val buf = ByteArray(2048)
             val pkt = DatagramPacket(buf, buf.size)
             while (running.get() && !sock.isClosed) {
@@ -652,6 +667,7 @@ class RelayTunnelClient(
             }
         }, "jiter-relay-rx").apply {
             isDaemon = true
+            priority = (Thread.MAX_PRIORITY - 1).coerceIn(Thread.NORM_PRIORITY, Thread.MAX_PRIORITY)
             start()
         }
         readerThread = thread
@@ -734,14 +750,22 @@ class RelayTunnelClient(
             }
             RelayProtocol.MSG_DATA_PLAIN -> {
                 if (plainLen > 0) {
-                    val payload = plainBytes.copyOfRange(plainOff, plainOff + plainLen)
+                    val payload = if (plainOff == 0 && plainLen == plainBytes.size) {
+                        plainBytes
+                    } else {
+                        plainBytes.copyOfRange(plainOff, plainOff + plainLen)
+                    }
                     rxPacketsCounter.incrementAndGet()
                     onDownlinkPacket(payload)
                 }
             }
             RelayProtocol.MSG_DATA_FEC -> {
                 if (plainLen >= FecFrame.HEADER_SIZE) {
-                    val wireFec = plainBytes.copyOfRange(plainOff, plainOff + plainLen)
+                    val wireFec = if (plainOff == 0 && plainLen == plainBytes.size) {
+                        plainBytes
+                    } else {
+                        plainBytes.copyOfRange(plainOff, plainOff + plainLen)
+                    }
                     val delivered = try {
                         val fecFrame = FecFrame.fromWireBytes(wireFec)
                         synchronized(fecLock) {
@@ -756,6 +780,34 @@ class RelayTunnelClient(
                     }
                 }
             }
+        }
+    }
+
+    companion object {
+        private const val UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024
+
+        /**
+         * Returns `false` for IPv4 TCP segments (including small TCP ACKs) and IPv4 DNS (UDP/53)
+         * so reliable TCP traffic keeps `TIER_GAME` VIP queue priority without wasting 2x UDP
+         * bandwidth & CPU on redundant XOR FEC parity during bulk downloads/Speedtests.
+         * Real UDP game packets and non-IPv4 diagnostic payloads remain FEC-eligible (`true`).
+         */
+        internal fun isFecEligibleGamePacket(rawIpv4: ByteArray, length: Int): Boolean {
+            if (length < 20 || length > rawIpv4.size) return true
+            val version = (rawIpv4[0].toInt() ushr 4) and 0x0F
+            if (version != 4) return true
+            val ihl = (rawIpv4[0].toInt() and 0x0F) * 4
+            if (ihl < 20 || ihl > length) return true
+            val totalLen = ((rawIpv4[2].toInt() and 0xFF) shl 8) or (rawIpv4[3].toInt() and 0xFF)
+            if (totalLen < ihl || totalLen > length) return true
+            val proto = rawIpv4[9].toInt() and 0xFF
+            if (proto == 6) return false
+            if (proto == 17 && ihl + 4 <= totalLen) {
+                val srcPort = ((rawIpv4[ihl].toInt() and 0xFF) shl 8) or (rawIpv4[ihl + 1].toInt() and 0xFF)
+                val dstPort = ((rawIpv4[ihl + 2].toInt() and 0xFF) shl 8) or (rawIpv4[ihl + 3].toInt() and 0xFF)
+                if (srcPort == 53 || dstPort == 53) return false
+            }
+            return true
         }
     }
 }

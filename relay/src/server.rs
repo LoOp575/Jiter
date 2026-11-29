@@ -8,7 +8,32 @@ use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(not(unix))]
+use std::time::Duration;
+use std::time::Instant;
+
+#[cfg(unix)]
+fn tune_udp_socket_buffers(sock: &UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    let fd = sock.as_raw_fd();
+    let buf_bytes: libc::c_int = 4 * 1024 * 1024;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&buf_bytes as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&buf_bytes as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
 
 use jiter_math::scoring::TrafficProfile;
 
@@ -169,7 +194,15 @@ impl RelayServer {
         }
 
         let client_socket = UdpSocket::bind(config.bind_addr)?;
-        client_socket.set_read_timeout(Some(Duration::from_millis(2)))?;
+        #[cfg(unix)]
+        {
+            tune_udp_socket_buffers(&client_socket);
+            client_socket.set_nonblocking(true)?;
+        }
+        #[cfg(not(unix))]
+        {
+            client_socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+        }
 
         let mut upstream_socket = None;
         let mut tun_device = None;
@@ -183,6 +216,8 @@ impl RelayServer {
                     "[::]:0".parse().expect("valid ipv6 bind")
                 };
                 let sock = UdpSocket::bind(bind_any)?;
+                #[cfg(unix)]
+                tune_udp_socket_buffers(&sock);
                 sock.set_nonblocking(true)?;
                 upstream_socket = Some(sock);
             }
@@ -247,33 +282,89 @@ impl RelayServer {
         caps
     }
 
+    #[cfg(unix)]
+    fn wait_for_io_events(&self, timeout_ms: libc::c_int) {
+        use std::os::unix::io::AsRawFd;
+
+        let mut fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            3
+        ];
+        let mut nfds: usize = 0;
+
+        fds[nfds].fd = self.client_socket.as_raw_fd();
+        nfds += 1;
+
+        if let Some(ref up_sock) = self.upstream_socket {
+            fds[nfds].fd = up_sock.as_raw_fd();
+            nfds += 1;
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref tun_dev) = self.tun_device {
+            fds[nfds].fd = tun_dev.raw_fd();
+            nfds += 1;
+        }
+
+        unsafe {
+            let _ = libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms);
+        }
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
+        const BATCH_LIMIT: usize = 256;
         let mut rx_buf = [0u8; 2048];
         let mut up_buf = [0u8; 2048];
         let mut tun_buf = [0u8; 2048];
+        #[cfg(unix)]
+        let mut saturated = false;
 
         while !self.stop_flag.load(Ordering::Relaxed) {
-            let now_ms = self.now_ms();
-
-            match self.client_socket.recv_from(&mut rx_buf) {
-                Ok((len, peer_addr)) => {
-                    self.handle_client_datagram(&rx_buf[..len], peer_addr, now_ms);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => return Err(e),
+            #[cfg(unix)]
+            if !saturated {
+                let poll_timeout_ms: libc::c_int = if self.sessions.has_any_pending_downstream() {
+                    1
+                } else {
+                    10
+                };
+                self.wait_for_io_events(poll_timeout_ms);
             }
 
-            // Drain return packets from upstream UDP socket (Forward mode)
+            let now_ms = self.now_ms();
+
+            // 1. Drain a full burst of incoming client UDP datagrams (non-blocking on Unix)
+            let mut client_drained = 0usize;
+            while client_drained < BATCH_LIMIT {
+                match self.client_socket.recv_from(&mut rx_buf) {
+                    Ok((len, peer_addr)) => {
+                        client_drained += 1;
+                        self.handle_client_datagram(&rx_buf[..len], peer_addr, now_ms);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                #[cfg(not(unix))]
+                break;
+            }
+
+            // 2. Drain return packets from upstream UDP socket (Forward mode)
+            let mut up_drained = 0usize;
             if let Some(ref up_sock) = self.upstream_socket {
-                let mut drained = 0usize;
-                while drained < 64 {
+                while up_drained < BATCH_LIMIT {
                     match up_sock.recv_from(&mut up_buf) {
                         Ok((len, _src)) => {
-                            drained += 1;
+                            up_drained += 1;
                             if len > 0 && len <= MAX_PAYLOAD_BYTES {
                                 if let Some(sid) = self.last_forward_session_id {
                                     if let Some(sess) = self.sessions.get_mut(sid) {
@@ -306,13 +397,13 @@ impl RelayServer {
                 }
             }
 
-            // Drain return IPv4 internet packets from Linux /dev/net/tun (Tun NAT mode)
+            // 3. Drain return IPv4 internet packets from Linux /dev/net/tun (Tun NAT mode)
+            let mut tun_drained = 0usize;
             if let Some(ref mut tun_dev) = self.tun_device {
-                let mut drained = 0usize;
-                while drained < 64 {
+                while tun_drained < BATCH_LIMIT {
                     match tun_dev.read_packet(&mut tun_buf) {
                         Ok(len) if len >= 20 && len <= MAX_PAYLOAD_BYTES => {
-                            drained += 1;
+                            tun_drained += 1;
                             self.counters.tun_rx_packets.fetch_add(1, Ordering::Relaxed);
                             if let Some(summary) = parse_ipv4_summary(&tun_buf[..len]) {
                                 if let Some(sid) = self.ip_pool.lookup_session_by_ip(summary.dst_ip)
@@ -343,7 +434,15 @@ impl RelayServer {
                 }
             }
 
+            // 4. Immediately flush downstream queues (matched 1:1 to TUN batch size)
             self.drain_all_downstream(now_ms);
+
+            #[cfg(unix)]
+            {
+                saturated = client_drained >= BATCH_LIMIT
+                    || up_drained >= BATCH_LIMIT
+                    || tun_drained >= BATCH_LIMIT;
+            }
 
             if now_ms.saturating_sub(self.last_evict_ms) >= 5_000 {
                 let expired = self.sessions.evict_expired(now_ms);
@@ -772,10 +871,11 @@ impl RelayServer {
     }
 
     fn drain_all_downstream(&mut self, now_ms: i64) {
-        let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        let sock = &self.client_socket;
+        let counters = &self.counters;
 
         for sess in self.sessions.iter_mut() {
-            let mut budget = 32usize;
+            let mut budget = 256usize;
             while budget > 0 {
                 let Some(pkt) = sess.downstream.dequeue(now_ms) else {
                     break;
@@ -798,7 +898,9 @@ impl RelayServer {
                         };
                         if let Some(bytes) = build_wire_frame(sess.cipher.as_ref(), hdr, &wire_fec)
                         {
-                            to_send.push((sess.peer_addr, bytes));
+                            if sock.send_to(&bytes, sess.peer_addr).is_ok() {
+                                counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 } else {
@@ -814,15 +916,11 @@ impl RelayServer {
                         fec_mode: fec_mode_to_u8(sess.fec_mode),
                     };
                     if let Some(bytes) = build_wire_frame(sess.cipher.as_ref(), hdr, &pkt.payload) {
-                        to_send.push((sess.peer_addr, bytes));
+                        if sock.send_to(&bytes, sess.peer_addr).is_ok() {
+                            counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-            }
-        }
-
-        for (addr, frame) in to_send {
-            if self.client_socket.send_to(&frame, addr).is_ok() {
-                self.counters.tx_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

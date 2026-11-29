@@ -69,6 +69,37 @@ pub fn parse_ipv4_summary(raw: &[u8]) -> Option<Ipv4PacketSummary> {
     })
 }
 
+/// Returns true if `raw` is an IPv4 TCP segment or IPv4 DNS (UDP port 53) packet.
+/// Such control/reliable packets keep `TrafficTier::Game` VIP queue priority (e.g. TCP ACKs
+/// `<= 96 B` and DNS queries) but should NOT be duplicated with XOR FEC because TCP has its
+/// own reliable retransmission and duplicating ACKs wastes bandwidth/CPU during bulk transfers.
+/// Non-IPv4 raw payloads (e.g. synthetic echo/FEC tests) return `false` so FEC remains active.
+pub fn is_ipv4_tcp_or_dns(raw: &[u8]) -> bool {
+    if raw.len() < 20 || (raw[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = ((raw[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || ihl > raw.len() {
+        return false;
+    }
+    let total_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+    if total_len < ihl || total_len > raw.len() {
+        return false;
+    }
+    let proto = raw[9];
+    if proto == 6 {
+        return true;
+    }
+    if proto == 17 && ihl + 4 <= total_len {
+        let src_port = u16::from_be_bytes([raw[ihl], raw[ihl + 1]]);
+        let dst_port = u16::from_be_bytes([raw[ihl + 2], raw[ihl + 3]]);
+        if src_port == 53 || dst_port == 53 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ephemeral RAM-only IPv4 pool for `10.77.0.2` .. `10.77.0.254` (gateway `10.77.0.1/24`).
 pub struct TunIpPool {
     subnet_prefix: [u8; 3],
@@ -200,6 +231,11 @@ impl LinuxTunDevice {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn raw_fd(&self) -> libc::c_int {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_raw_fd()
     }
 
     pub fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {

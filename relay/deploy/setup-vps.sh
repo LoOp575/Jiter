@@ -29,11 +29,14 @@ sysctl -w net.core.default_qdisc=fq
 sysctl -w net.ipv4.tcp_congestion_control=bbr || true
 sysctl -w net.core.rmem_max=16777216
 sysctl -w net.core.wmem_max=16777216
+sysctl -w net.core.rmem_default=4194304 || true
+sysctl -w net.core.wmem_default=4194304 || true
+sysctl -w net.core.netdev_max_backlog=16384 || true
 
 echo "==> [2/4] Creating Linux TUN device '${TUN_IFACE}' (${TUN_ADDR}, MTU 1280)..."
 ip link show "${TUN_IFACE}" >/dev/null 2>&1 || ip tuntap add dev "${TUN_IFACE}" mode tun
 ip addr replace "${TUN_ADDR}" dev "${TUN_IFACE}"
-ip link set dev "${TUN_IFACE}" mtu 1280 up
+ip link set dev "${TUN_IFACE}" mtu 1280 txqueuelen 1000 up
 
 echo "==> [3/4] Configuring iptables NAT MASQUERADE on WAN '${WAN_IFACE}'..."
 iptables -t nat -C POSTROUTING -s "${TUN_SUBNET}" -o "${WAN_IFACE}" -j MASQUERADE 2>/dev/null \
