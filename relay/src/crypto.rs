@@ -3,10 +3,10 @@
 //!   - PSK mutual authentication via HMAC-SHA256 (`hmac` + `sha2` + `subtle`)
 //!   - Directional key derivation via RFC 5869 HKDF-SHA256 (`hkdf`)
 //!   - Packet AEAD encryption via RFC 8439 ChaCha20-Poly1305 (`chacha20poly1305`)
-//!   - 64-packet sliding Anti-Replay Window (RFC 6479 style, updated only post-AEAD)
+//!   - 2048-packet sliding Anti-Replay Window (RFC 6479 style, updated only post-AEAD)
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use p256::ecdh::EphemeralSecret;
@@ -157,35 +157,47 @@ pub fn derive_session_keys(
     }
 }
 
-/// 64-packet sliding Anti-Replay Window (RFC 6479).
+const REPLAY_WORDS: usize = 32; // 32 * 64 = 2048-packet sliding window (WireGuard / RFC 6479)
+pub const REPLAY_WINDOW_SIZE: u32 = (REPLAY_WORDS * 64) as u32;
+
+/// 2048-packet sliding Anti-Replay Window (RFC 6479).
 /// Call `would_accept(seq)` before AEAD decrypt, and `mark_accepted(seq)` ONLY after AEAD passes.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ReplayWindow {
     initialized: bool,
     highest: u32,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WORDS],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReplayWindow {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            initialized: false,
+            highest: 0,
+            bitmap: [0u64; REPLAY_WORDS],
+        }
     }
 
     pub fn would_accept(&self, seq: u32) -> bool {
         if seq == 0 {
             return false;
         }
-        if !self.initialized {
-            return true;
-        }
-        if seq > self.highest {
+        if !self.initialized || seq > self.highest {
             return true;
         }
         let diff = self.highest - seq;
-        if diff >= 64 {
+        if diff >= REPLAY_WINDOW_SIZE {
             return false;
         }
-        (self.bitmap & (1u64 << diff)) == 0
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) == 0
     }
 
     pub fn mark_accepted(&mut self, seq: u32) {
@@ -195,21 +207,37 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.highest = seq;
-            self.bitmap = 1u64;
+            self.bitmap = [0u64; REPLAY_WORDS];
+            self.bitmap[0] = 1u64;
             return;
         }
         if seq > self.highest {
             let shift = seq - self.highest;
-            if shift >= 64 {
-                self.bitmap = 1u64;
+            if shift >= REPLAY_WINDOW_SIZE {
+                self.bitmap = [0u64; REPLAY_WORDS];
+                self.bitmap[0] = 1u64;
             } else {
-                self.bitmap = (self.bitmap << shift) | 1u64;
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = shift % 64;
+                for i in (0..REPLAY_WORDS).rev() {
+                    let mut v = 0u64;
+                    if i >= word_shift {
+                        v = self.bitmap[i - word_shift] << bit_shift;
+                        if bit_shift > 0 && i > word_shift {
+                            v |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                        }
+                    }
+                    self.bitmap[i] = v;
+                }
+                self.bitmap[0] |= 1u64;
             }
             self.highest = seq;
         } else {
             let diff = self.highest - seq;
-            if diff < 64 {
-                self.bitmap |= 1u64 << diff;
+            if diff < REPLAY_WINDOW_SIZE {
+                let word = (diff / 64) as usize;
+                let bit = diff % 64;
+                self.bitmap[word] |= 1u64 << bit;
             }
         }
     }
@@ -279,6 +307,30 @@ impl SessionCipher {
             .ok()
     }
 
+    /// Zero-allocation in-place ChaCha20-Poly1305 encryption into caller-provided `out_buf`.
+    pub fn encrypt_into(
+        &self,
+        session_id: u32,
+        sequence: u32,
+        aad_header: &[u8],
+        plaintext: &[u8],
+        out_buf: &mut [u8],
+    ) -> Option<usize> {
+        let total = plaintext.len().checked_add(AEAD_TAG_BYTES)?;
+        if out_buf.len() < total {
+            return None;
+        }
+        out_buf[..plaintext.len()].copy_from_slice(plaintext);
+        let nonce_bytes = Self::build_nonce(&self.tx_iv, session_id, sequence);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = self
+            .tx_cipher
+            .encrypt_in_place_detached(nonce, aad_header, &mut out_buf[..plaintext.len()])
+            .ok()?;
+        out_buf[plaintext.len()..total].copy_from_slice(tag.as_slice());
+        Some(total)
+    }
+
     pub fn decrypt_and_check_replay(
         &mut self,
         session_id: u32,
@@ -307,5 +359,36 @@ impl SessionCipher {
         // Update replay window strictly AFTER Poly1305 authentication succeeds
         self.replay_window.mark_accepted(sequence);
         Some(plaintext)
+    }
+
+    /// Zero-allocation in-place ChaCha20-Poly1305 decryption with 2048-packet anti-replay check.
+    pub fn decrypt_into_and_check_replay(
+        &mut self,
+        session_id: u32,
+        sequence: u32,
+        aad_header: &[u8],
+        ciphertext: &[u8],
+        out_buf: &mut [u8],
+    ) -> Option<usize> {
+        if ciphertext.len() < AEAD_TAG_BYTES {
+            return None;
+        }
+        if !self.replay_window.would_accept(sequence) {
+            return None;
+        }
+        let plain_len = ciphertext.len() - AEAD_TAG_BYTES;
+        if out_buf.len() < plain_len {
+            return None;
+        }
+        out_buf[..plain_len].copy_from_slice(&ciphertext[..plain_len]);
+        let tag = Tag::from_slice(&ciphertext[plain_len..]);
+        let nonce_bytes = Self::build_nonce(&self.rx_iv, session_id, sequence);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        self.rx_cipher
+            .decrypt_in_place_detached(nonce, aad_header, &mut out_buf[..plain_len], tag)
+            .ok()?;
+        // Update replay window strictly AFTER Poly1305 authentication succeeds
+        self.replay_window.mark_accepted(sequence);
+        Some(plain_len)
     }
 }

@@ -156,6 +156,42 @@ void jiter_local_tcp_stats(
     uint64_t* out_tx_bytes
 );
 
+/* Stage 6.5: Native ChaCha20-Poly1305 AEAD + 2048-packet Anti-Replay Window */
+typedef struct JiterAeadHandle JiterAeadHandle;
+
+JiterAeadHandle* jiter_aead_create(
+    const uint8_t* tx_key_32,
+    const uint8_t* rx_key_32,
+    const uint8_t* tx_iv_4,
+    const uint8_t* rx_iv_4
+);
+
+void jiter_aead_destroy(JiterAeadHandle* handle);
+
+int32_t jiter_aead_encrypt(
+    const JiterAeadHandle* handle,
+    uint32_t session_id,
+    uint32_t sequence,
+    const uint8_t* aad_ptr,
+    size_t aad_len,
+    const uint8_t* plain_ptr,
+    size_t plain_len,
+    uint8_t* out_ptr,
+    size_t out_cap
+);
+
+int32_t jiter_aead_decrypt(
+    JiterAeadHandle* handle,
+    uint32_t session_id,
+    uint32_t sequence,
+    const uint8_t* aad_ptr,
+    size_t aad_len,
+    const uint8_t* ct_ptr,
+    size_t ct_len,
+    uint8_t* out_ptr,
+    size_t out_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

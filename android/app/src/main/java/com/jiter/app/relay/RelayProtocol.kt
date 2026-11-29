@@ -114,6 +114,30 @@ object RelayProtocol {
             ((buf[off + 5].toLong() and 0xFFL) shl 16) or
             ((buf[off + 6].toLong() and 0xFFL) shl 8) or
             (buf[off + 7].toLong() and 0xFFL)
+
+    /** Zero-allocation 16-byte WireHeader encoder directly into caller buffer `out[off..off+15]`. */
+    internal fun packHeaderInto(
+        out: ByteArray,
+        off: Int,
+        msgType: Int,
+        trafficTier: Int,
+        flags: Int,
+        sessionId: Int,
+        sequence: Int,
+        payloadLen: Int,
+        pacerQ8: Int,
+        fecMode: Int,
+    ) {
+        out[off] = MAGIC_0
+        out[off + 1] = MAGIC_1
+        out[off + 2] = (((WIRE_VERSION and 0x0F) shl 4) or (msgType and 0x0F)).toByte()
+        out[off + 3] = (((trafficTier and 0x03) shl 6) or (flags and 0x3F)).toByte()
+        putU32(out, off + 4, sessionId)
+        putU32(out, off + 8, sequence)
+        putU16(out, off + 12, payloadLen)
+        out[off + 14] = (pacerQ8 and 0xFF).toByte()
+        out[off + 15] = (fecMode and 0xFF).toByte()
+    }
 }
 
 data class WireHeader(

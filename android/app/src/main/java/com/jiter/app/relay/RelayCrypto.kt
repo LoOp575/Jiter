@@ -222,13 +222,14 @@ class SessionKeyMaterial(
 )
 
 /**
- * 64-packet sliding Anti-Replay Window (RFC 6479).
- * Matches Rust `relay::crypto::ReplayWindow` using unsigned 32-bit sequence comparison.
+ * 2048-packet sliding Anti-Replay Window (RFC 6479 / WireGuard standard).
+ * Matches Rust `relay::crypto::ReplayWindow` and `engine_rust::aead::ReplayWindow2048`
+ * using unsigned 32-bit sequence comparison so Wi-Fi/4G reordering bursts never drop packets.
  */
 class ReplayWindow {
     private var initialized: Boolean = false
     private var highest: Long = 0L
-    private var bitmap: Long = 0L
+    private val bitmap = LongArray(WINDOW_WORDS)
 
     fun wouldAccept(sequence: Int): Boolean {
         val seq = sequence.toLong() and 0xFFFF_FFFFL
@@ -236,8 +237,10 @@ class ReplayWindow {
         if (!initialized) return true
         if (seq > highest) return true
         val diff = highest - seq
-        if (diff >= 64L) return false
-        return (bitmap and (1L shl diff.toInt())) == 0L
+        if (diff >= WINDOW_SIZE_LONG) return false
+        val word = (diff ushr 6).toInt()
+        val bit = (diff and 63L).toInt()
+        return (bitmap[word] and (1L shl bit)) == 0L
     }
 
     fun markAccepted(sequence: Int) {
@@ -246,38 +249,61 @@ class ReplayWindow {
         if (!initialized) {
             initialized = true
             highest = seq
-            bitmap = 1L
+            bitmap.fill(0L)
+            bitmap[0] = 1L
             return
         }
         if (seq > highest) {
             val shift = seq - highest
-            bitmap = if (shift >= 64L) {
-                1L
+            if (shift >= WINDOW_SIZE_LONG) {
+                bitmap.fill(0L)
+                bitmap[0] = 1L
             } else {
-                (bitmap shl shift.toInt()) or 1L
+                val wordShift = (shift ushr 6).toInt()
+                val bitShift = (shift and 63L).toInt()
+                for (i in WINDOW_WORDS - 1 downTo 0) {
+                    var v = 0L
+                    if (i >= wordShift) {
+                        v = bitmap[i - wordShift] shl bitShift
+                        if (bitShift > 0 && i > wordShift) {
+                            v = v or (bitmap[i - wordShift - 1] ushr (64 - bitShift))
+                        }
+                    }
+                    bitmap[i] = v
+                }
+                bitmap[0] = bitmap[0] or 1L
             }
             highest = seq
         } else {
             val diff = highest - seq
-            if (diff < 64L) {
-                bitmap = bitmap or (1L shl diff.toInt())
+            if (diff < WINDOW_SIZE_LONG) {
+                val word = (diff ushr 6).toInt()
+                val bit = (diff and 63L).toInt()
+                bitmap[word] = bitmap[word] or (1L shl bit)
             }
         }
+    }
+
+    companion object {
+        private const val WINDOW_WORDS = 32
+        const val WINDOW_SIZE = WINDOW_WORDS * 64 // 2048 packets
+        private const val WINDOW_SIZE_LONG = WINDOW_SIZE.toLong()
     }
 }
 
 /**
- * Directional RFC 8439 ChaCha20-Poly1305 AEAD session cipher with Anti-Replay Window.
+ * Directional RFC 8439 ChaCha20-Poly1305 AEAD session cipher with 2048-packet Anti-Replay Window.
  *
- * Reuses one JCA `Cipher` instance and 12-byte nonce buffer per direction under `txLock` / `rxLock`
- * to eliminate per-packet provider lookup & native EVP allocation overhead under high throughput.
+ * Fast path (Stage 6.5): uses native Rust ChaCha20-Poly1305 inside `libjiter_native.so`
+ * (zero heap allocations per packet, LLVM -O3 / ARM64 NEON, separate TX/RX locks).
+ * Fallback (JVM unit tests / non-native): reuses one JCA `Cipher` + 12-byte nonce per direction.
  */
 class SessionCipher private constructor(
     txKeyBytes: ByteArray,
     rxKeyBytes: ByteArray,
     private val txIv: ByteArray,
     private val rxIv: ByteArray,
-) {
+) : AutoCloseable {
     private val txKeySpec = SecretKeySpec(txKeyBytes, "ChaCha20")
     private val rxKeySpec = SecretKeySpec(rxKeyBytes, "ChaCha20")
     private val txLock = Any()
@@ -288,20 +314,63 @@ class SessionCipher private constructor(
     private var rxCipher: Cipher? = null
     private val replayWindow = ReplayWindow()
 
-    fun encrypt(
+    @Volatile
+    private var nativeHandle: Long = NativeAeadBridge.create(txKeyBytes, rxKeyBytes, txIv, rxIv)
+
+    val isNativeBacked: Boolean
+        get() = nativeHandle != 0L
+
+    override fun close() {
+        synchronized(txLock) {
+            synchronized(rxLock) {
+                val h = nativeHandle
+                nativeHandle = 0L
+                if (h != 0L) {
+                    NativeAeadBridge.destroy(h)
+                }
+            }
+        }
+    }
+
+    /**
+     * Zero-allocation hot-path encrypt directly into caller-provided `outBuf[outOff..]`.
+     * Returns ciphertext+tag length (`plainLen + 16`), or `-1` on failure.
+     */
+    fun encryptInto(
         sessionId: Int,
         sequence: Int,
-        aadHeader: ByteArray,
+        aadBuf: ByteArray,
+        aadOff: Int,
+        aadLen: Int,
         plaintext: ByteArray,
-        plainLen: Int = plaintext.size,
-    ): ByteArray? = synchronized(txLock) {
+        plainOff: Int,
+        plainLen: Int,
+        outBuf: ByteArray,
+        outOff: Int,
+    ): Int = synchronized(txLock) {
+        val h = nativeHandle
+        if (h != 0L) {
+            return@synchronized NativeAeadBridge.encryptInto(
+                handle = h,
+                sessionId = sessionId,
+                sequence = sequence,
+                aad = aadBuf,
+                aadOff = aadOff,
+                aadLen = aadLen,
+                plain = plaintext,
+                plainOff = plainOff,
+                plainLen = plainLen,
+                out = outBuf,
+                outOff = outOff,
+            )
+        }
         fillNonce(txNonce, txIv, sessionId, sequence)
         val cached = txCipher
         if (cached != null) {
             try {
                 cached.init(Cipher.ENCRYPT_MODE, txKeySpec, IvParameterSpec(txNonce))
-                cached.updateAAD(aadHeader)
-                return@synchronized cached.doFinal(plaintext, 0, plainLen)
+                cached.updateAAD(aadBuf, aadOff, aadLen)
+                return@synchronized cached.doFinal(plaintext, plainOff, plainLen, outBuf, outOff)
             } catch (_: Exception) {
                 txCipher = null
             }
@@ -309,14 +378,101 @@ class SessionCipher private constructor(
         try {
             val fresh = Cipher.getInstance("ChaCha20-Poly1305")
             fresh.init(Cipher.ENCRYPT_MODE, txKeySpec, IvParameterSpec(txNonce))
-            fresh.updateAAD(aadHeader)
-            val out = fresh.doFinal(plaintext, 0, plainLen)
+            fresh.updateAAD(aadBuf, aadOff, aadLen)
+            val written = fresh.doFinal(plaintext, plainOff, plainLen, outBuf, outOff)
             txCipher = fresh
-            out
+            written
         } catch (_: Exception) {
             txCipher = null
-            null
+            -1
         }
+    }
+
+    /**
+     * Zero-allocation hot-path decrypt + 2048-packet anti-replay check directly into `outBuf[outOff..]`.
+     * Returns plaintext length (`>= 0`), or `-1` on replay / Poly1305 tag mismatch / error.
+     */
+    fun decryptIntoAndCheckReplay(
+        sessionId: Int,
+        sequence: Int,
+        aadBuf: ByteArray,
+        aadOff: Int,
+        aadLen: Int,
+        ciphertext: ByteArray,
+        ctOff: Int,
+        ctLen: Int,
+        outBuf: ByteArray,
+        outOff: Int,
+    ): Int = synchronized(rxLock) {
+        if (ctLen < RelayCrypto.AEAD_TAG_BYTES) return@synchronized -1
+        val h = nativeHandle
+        if (h != 0L) {
+            return@synchronized NativeAeadBridge.decryptInto(
+                handle = h,
+                sessionId = sessionId,
+                sequence = sequence,
+                aad = aadBuf,
+                aadOff = aadOff,
+                aadLen = aadLen,
+                ct = ciphertext,
+                ctOff = ctOff,
+                ctLen = ctLen,
+                out = outBuf,
+                outOff = outOff,
+            )
+        }
+        if (!replayWindow.wouldAccept(sequence)) return@synchronized -1
+        fillNonce(rxNonce, rxIv, sessionId, sequence)
+        val cached = rxCipher
+        if (cached != null) {
+            try {
+                cached.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
+                cached.updateAAD(aadBuf, aadOff, aadLen)
+                val written = cached.doFinal(ciphertext, ctOff, ctLen, outBuf, outOff)
+                replayWindow.markAccepted(sequence)
+                return@synchronized written
+            } catch (_: java.security.InvalidAlgorithmParameterException) {
+                rxCipher = null
+            } catch (_: Exception) {
+                rxCipher = null
+                return@synchronized -1
+            }
+        }
+        try {
+            val fresh = Cipher.getInstance("ChaCha20-Poly1305")
+            fresh.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
+            fresh.updateAAD(aadBuf, aadOff, aadLen)
+            val written = fresh.doFinal(ciphertext, ctOff, ctLen, outBuf, outOff)
+            replayWindow.markAccepted(sequence)
+            rxCipher = fresh
+            written
+        } catch (_: Exception) {
+            rxCipher = null
+            -1
+        }
+    }
+
+    fun encrypt(
+        sessionId: Int,
+        sequence: Int,
+        aadHeader: ByteArray,
+        plaintext: ByteArray,
+        plainLen: Int = plaintext.size,
+    ): ByteArray? {
+        val out = ByteArray(plainLen + RelayCrypto.AEAD_TAG_BYTES)
+        val n = encryptInto(
+            sessionId = sessionId,
+            sequence = sequence,
+            aadBuf = aadHeader,
+            aadOff = 0,
+            aadLen = aadHeader.size,
+            plaintext = plaintext,
+            plainOff = 0,
+            plainLen = plainLen,
+            outBuf = out,
+            outOff = 0,
+        )
+        return if (n == out.size) out else if (n > 0) out.copyOf(n) else null
     }
 
     fun decryptAndCheckReplay(
@@ -326,41 +482,22 @@ class SessionCipher private constructor(
         ciphertext: ByteArray,
         offset: Int = 0,
         length: Int = ciphertext.size - offset,
-    ): ByteArray? = synchronized(rxLock) {
+    ): ByteArray? {
         if (length < RelayCrypto.AEAD_TAG_BYTES) return null
-        if (!replayWindow.wouldAccept(sequence)) return null
-        fillNonce(rxNonce, rxIv, sessionId, sequence)
-        val cached = rxCipher
-        if (cached != null) {
-            try {
-                cached.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
-                cached.updateAAD(aadHeader)
-                val plain = cached.doFinal(ciphertext, offset, length)
-                // Update replay window strictly AFTER Poly1305 authentication succeeds
-                replayWindow.markAccepted(sequence)
-                return@synchronized plain
-            } catch (_: java.security.InvalidAlgorithmParameterException) {
-                // Re-init with an identical nonce (e.g. unit test retry) requires a fresh Cipher
-                rxCipher = null
-            } catch (_: Exception) {
-                // Tampered tag or cipher error: clear cached instance and reject without advancing replay window
-                rxCipher = null
-                return@synchronized null
-            }
-        }
-        try {
-            val fresh = Cipher.getInstance("ChaCha20-Poly1305")
-            fresh.init(Cipher.DECRYPT_MODE, rxKeySpec, IvParameterSpec(rxNonce))
-            fresh.updateAAD(aadHeader)
-            val plain = fresh.doFinal(ciphertext, offset, length)
-            // Update replay window strictly AFTER Poly1305 authentication succeeds
-            replayWindow.markAccepted(sequence)
-            rxCipher = fresh
-            plain
-        } catch (_: Exception) {
-            rxCipher = null
-            null
-        }
+        val out = ByteArray(length - RelayCrypto.AEAD_TAG_BYTES)
+        val n = decryptIntoAndCheckReplay(
+            sessionId = sessionId,
+            sequence = sequence,
+            aadBuf = aadHeader,
+            aadOff = 0,
+            aadLen = aadHeader.size,
+            ciphertext = ciphertext,
+            ctOff = offset,
+            ctLen = length,
+            outBuf = out,
+            outOff = 0,
+        )
+        return if (n == out.size) out else if (n >= 0) out.copyOf(n) else null
     }
 
     private fun fillNonce(out: ByteArray, iv: ByteArray, sessionId: Int, sequence: Int) {

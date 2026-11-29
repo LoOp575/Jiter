@@ -6,6 +6,7 @@
 //!   - **C++** (`engine-native/cpp/`): Slab PacketPool memory manager, Strict Priority Scheduler & JNI bridge
 //!   - **Kotlin** (`android/`): Android UI, VpnService, Notification, Usage Access & swappable backend config
 
+pub mod aead;
 pub mod controller;
 pub mod ewma;
 pub mod fec;

@@ -115,6 +115,8 @@ data class SessionSnapshot(
     val localPacedBytes: Long = 0L,
     val relayConnected: Boolean = false,
     val relayEncrypted: Boolean = false,
+    val relayNativeAead: Boolean = false,
+    val relayConnectDiag: String? = null,
     val fullInternetTunnelActive: Boolean = false,
     val assignedTunnelIp: String? = null,
     val relayRegion: String? = null,

@@ -531,9 +531,15 @@ class MainActivity : AppCompatActivity() {
             appendLine("Latency : SRTT=$rtt | Relay=$relayRtt | Jitter=$jitter")
             appendLine("Link    : Bloat=$bloat | Loss=$loss | Net=${snapshot.networkType}")
             appendLine("Actuator: FEC=${snapshot.fecMode.label} | BG Pacer=$pacerPct% | Route=${snapshot.selectedRoute.label}")
-            appendLine("Tunnel  : AEAD=${snapshot.relayEncrypted} | FullTUN=${snapshot.fullInternetTunnelActive} | LocalShaper=${snapshot.localShaperActive}")
+            val aeadLabel = when {
+                !snapshot.relayEncrypted -> "false"
+                snapshot.relayNativeAead -> "Native"
+                else -> "JCA"
+            }
+            val relayDiag = snapshot.relayConnectDiag?.let { " [$it]" } ?: ""
+            appendLine("Tunnel  : AEAD=$aeadLabel | FullTUN=${snapshot.fullInternetTunnelActive} | LocalShaper=${snapshot.localShaperActive}")
             appendLine("Local   : ActiveFlows=${snapshot.localActiveFlows} | PacedBG=${snapshot.localPacedBytes / 1024} KB | IP=${snapshot.assignedTunnelIp ?: "-"}")
-            appendLine("Relay   : Connected=${snapshot.relayConnected} (${snapshot.relayRegion ?: "-"}) | CP=${snapshot.controlPlaneActive}")
+            appendLine("Relay   : Connected=${snapshot.relayConnected} (${snapshot.relayRegion ?: "-"}) | CP=${snapshot.controlPlaneActive}$relayDiag")
             appendLine("Counters: TX=${snapshot.tunTxPackets} | RX=${snapshot.tunRxPackets} | FEC Recov=${snapshot.fecRecoveredPackets}")
             appendLine("Config  : ${cfg.summaryLabel()}")
             append("Reasons : $reasons")

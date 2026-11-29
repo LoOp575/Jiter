@@ -52,6 +52,7 @@ data class RelayDataStats(
 class RelayTunnelClient(
     private val onDownlinkPacket: (ByteArray) -> Unit,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val onDownlinkPacketSlice: ((ByteArray, Int, Int) -> Unit)? = null,
 ) {
     private val secureRandom = SecureRandom()
     private val running = AtomicBoolean(false)
@@ -100,10 +101,16 @@ class RelayTunnelClient(
     private var readerThread: Thread? = null
 
     private val sendLock = Any()
+    private val txFrameBuf = ByteArray(2048)
+    private val txDatagram = DatagramPacket(txFrameBuf, 0)
     private val fecLock = Any()
     private var activeUplinkFecMode: FecMode = FecMode.OFF
     private var uplinkFecEncoder: InterleavedXorFecEncoder? = null
     private val downlinkFecDecoder = InterleavedXorFecDecoder(maxTrackedGroups = 96)
+
+    @Volatile
+    var lastFailureReason: String? = null
+        private set
 
     private val relayEwmaLock = Any()
     private val relayEwma = BitwiseEwmaEstimator()
@@ -140,6 +147,9 @@ class RelayTunnelClient(
     val isEncrypted: Boolean
         get() = encryptedFlag.get() && sessionCipher != null
 
+    val isNativeAeadActive: Boolean
+        get() = isEncrypted && sessionCipher?.isNativeBacked == true
+
     val assignedIpv4: String?
         get() = assignedIpv4Internal
 
@@ -166,7 +176,11 @@ class RelayTunnelClient(
         socketProtector: (DatagramSocket) -> Boolean,
     ): Boolean {
         disconnect(sendGoodbye = true)
-        if (!config.hasCustomRelay()) return false
+        lastFailureReason = null
+        if (!config.hasCustomRelay()) {
+            lastFailureReason = "No relay host"
+            return false
+        }
 
         val host = config.relayHost.trim()
         val port = config.relayPort.coerceIn(1, 65535)
@@ -248,13 +262,21 @@ class RelayTunnelClient(
                     pacerQ8 = 255,
                     fecMode = 0,
                 )
-                sendRawFrame(hdr.frameBytes(encPayload))
+                val helloFrame = hdr.frameBytes(encPayload)
 
-                val gotAck = helloWait.latch.await(1_000L, TimeUnit.MILLISECONDS)
+                var gotAck = false
+                for (attempt in 1..HELLO_MAX_ATTEMPTS) {
+                    sendRawFrame(helloFrame)
+                    if (helloWait.latch.await(HELLO_ATTEMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        gotAck = true
+                        break
+                    }
+                }
                 pendingHello = null
 
                 val encAck = helloWait.encryptedAck
                 if (!gotAck || encAck == null) {
+                    lastFailureReason = "HELLO timeout (${HELLO_MAX_ATTEMPTS}x)"
                     disconnect(sendGoodbye = false)
                     return false
                 }
@@ -267,12 +289,14 @@ class RelayTunnelClient(
                     bodyBeforeTag = encAck.bodyBeforeTag,
                 )
                 if (!RelayCrypto.constantTimeEquals(expectedServerTag, encAck.authTag)) {
+                    lastFailureReason = "Auth MAC mismatch (PSK)"
                     disconnect(sendGoodbye = false)
                     return false
                 }
 
                 val ecdhShared = clientKp.diffieHellman(encAck.serverPub)
                 if (ecdhShared == null) {
+                    lastFailureReason = "ECDH key exchange failed"
                     disconnect(sendGoodbye = false)
                     return false
                 }
@@ -290,6 +314,7 @@ class RelayTunnelClient(
                 acceptedMtuInternal = encAck.base.acceptedMtu.coerceIn(576, 1400)
                 relayCapsInternal = encAck.base.relayCaps
                 assignedIpv4Internal = encAck.assignedIpv4String
+                lastFailureReason = null
                 connectedFlag.set(true)
                 true
             } else {
@@ -307,9 +332,16 @@ class RelayTunnelClient(
                     pacerQ8 = 255,
                     fecMode = 0,
                 )
-                sendRawFrame(hdr.frameBytes(helloPayload))
+                val helloFrame = hdr.frameBytes(helloPayload)
 
-                val gotAck = helloWait.latch.await(700L, TimeUnit.MILLISECONDS)
+                var gotAck = false
+                for (attempt in 1..2) {
+                    sendRawFrame(helloFrame)
+                    if (helloWait.latch.await(600L, TimeUnit.MILLISECONDS)) {
+                        gotAck = true
+                        break
+                    }
+                }
                 pendingHello = null
 
                 val ack = helloWait.plainAck
@@ -317,15 +349,18 @@ class RelayTunnelClient(
                     relayRegion = ack.regionTag
                     acceptedMtuInternal = ack.acceptedMtu.coerceIn(576, 1400)
                     relayCapsInternal = ack.relayCaps
+                    lastFailureReason = null
                     connectedFlag.set(true)
                     true
                 } else {
+                    lastFailureReason = "Plain HELLO timeout"
                     connectedFlag.set(false)
                     relayRegion = null
                     false
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastFailureReason = e.javaClass.simpleName
             disconnect(sendGoodbye = false)
             false
         }
@@ -483,15 +518,16 @@ class RelayTunnelClient(
                 for (fr in frames) {
                     val fecWire = fr.toWireBytes()
                     if (fecWire.size > maxPlain) continue
-                    val wire = buildOutgoingFrame(
+                    val ok = sendFramedPacket(
                         msgType = RelayProtocol.MSG_DATA_FEC,
                         tier = trafficTier,
                         extraFlags = if (fr.isParity) RelayProtocol.FLAG_FEC_PARITY else 0,
                         pacerQ8 = pacerQ8,
                         wireFecMode = wireFecMode,
                         plaintext = fecWire,
+                        plainLen = fecWire.size,
                     )
-                    if (wire == null || !sendRawFrame(wire)) {
+                    if (!ok) {
                         allSent = false
                     }
                 }
@@ -500,7 +536,7 @@ class RelayTunnelClient(
             }
         }
 
-        val wire = buildOutgoingFrame(
+        val ok = sendFramedPacket(
             msgType = RelayProtocol.MSG_DATA_PLAIN,
             tier = trafficTier,
             extraFlags = 0,
@@ -508,9 +544,7 @@ class RelayTunnelClient(
             wireFecMode = wireFecMode,
             plaintext = rawIpv4,
             plainLen = length,
-        ) ?: return false
-
-        val ok = sendRawFrame(wire)
+        )
         if (ok) txPacketsCounter.incrementAndGet()
         return ok
     }
@@ -532,7 +566,7 @@ class RelayTunnelClient(
 
     fun disconnect(sendGoodbye: Boolean = true) {
         if (sendGoodbye && running.get() && sessionId != 0) {
-            val byeFrame = buildOutgoingFrame(
+            sendFramedPacket(
                 msgType = RelayProtocol.MSG_CONTROL,
                 tier = RelayProtocol.TIER_GAME,
                 extraFlags = RelayProtocol.FLAG_GOODBYE,
@@ -541,15 +575,11 @@ class RelayTunnelClient(
                 plaintext = ByteArray(0),
                 plainLen = 0,
             )
-            if (byeFrame != null) {
-                sendRawFrame(byeFrame)
-            }
         }
 
         running.set(false)
         connectedFlag.set(false)
         encryptedFlag.set(false)
-        sessionCipher = null
         pendingHello?.latch?.countDown()
         pendingProbe?.latch?.countDown()
         pendingHello = null
@@ -573,6 +603,11 @@ class RelayTunnelClient(
             }
         }
 
+        // Release native Rust ChaCha20-Poly1305 handle strictly after reader loop exits
+        val oldCipher = sessionCipher
+        sessionCipher = null
+        oldCipher?.close()
+
         remoteAddr = null
         activeHost = ""
         activePort = 0
@@ -581,6 +616,88 @@ class RelayTunnelClient(
         assignedIpv4Internal = null
         relayCapsInternal = 0
         sessionId = 0
+    }
+
+    /**
+     * Zero-allocation hot-path packet framer + AEAD encryptor + UDP transmitter.
+     * Packs the 16-byte WireHeader into `txFrameBuf[0..15]`, encrypts plaintext directly into
+     * `txFrameBuf[16..]` via native Rust ChaCha20-Poly1305 (or cached JCA fallback), and sends
+     * using the pre-allocated `txDatagram` under `sendLock`.
+     */
+    private fun sendFramedPacket(
+        msgType: Int,
+        tier: Int,
+        extraFlags: Int,
+        pacerQ8: Int,
+        wireFecMode: Int,
+        plaintext: ByteArray,
+        plainLen: Int,
+    ): Boolean {
+        val sock = socket ?: return false
+        val target = remoteAddr ?: return false
+        val sid = sessionId
+        val seq = txSeq.getAndIncrement()
+        val cipher = sessionCipher
+
+        return try {
+            synchronized(sendLock) {
+                val frameLen: Int
+                if (cipher != null) {
+                    val ctLen = plainLen + RelayCrypto.AEAD_TAG_BYTES
+                    if (ctLen > RelayProtocol.MAX_PAYLOAD_BYTES) return false
+                    RelayProtocol.packHeaderInto(
+                        out = txFrameBuf,
+                        off = 0,
+                        msgType = msgType,
+                        trafficTier = tier,
+                        flags = extraFlags or RelayProtocol.FLAG_ENCRYPTED,
+                        sessionId = sid,
+                        sequence = seq,
+                        payloadLen = ctLen,
+                        pacerQ8 = pacerQ8,
+                        fecMode = wireFecMode,
+                    )
+                    val written = cipher.encryptInto(
+                        sessionId = sid,
+                        sequence = seq,
+                        aadBuf = txFrameBuf,
+                        aadOff = 0,
+                        aadLen = RelayProtocol.WIRE_HEADER_BYTES,
+                        plaintext = plaintext,
+                        plainOff = 0,
+                        plainLen = plainLen,
+                        outBuf = txFrameBuf,
+                        outOff = RelayProtocol.WIRE_HEADER_BYTES,
+                    )
+                    if (written <= 0) return false
+                    frameLen = RelayProtocol.WIRE_HEADER_BYTES + written
+                } else {
+                    if (plainLen > RelayProtocol.MAX_PAYLOAD_BYTES) return false
+                    RelayProtocol.packHeaderInto(
+                        out = txFrameBuf,
+                        off = 0,
+                        msgType = msgType,
+                        trafficTier = tier,
+                        flags = extraFlags and RelayProtocol.FLAG_ENCRYPTED.inv(),
+                        sessionId = sid,
+                        sequence = seq,
+                        payloadLen = plainLen,
+                        pacerQ8 = pacerQ8,
+                        fecMode = wireFecMode,
+                    )
+                    if (plainLen > 0) {
+                        System.arraycopy(plaintext, 0, txFrameBuf, RelayProtocol.WIRE_HEADER_BYTES, plainLen)
+                    }
+                    frameLen = RelayProtocol.WIRE_HEADER_BYTES + plainLen
+                }
+                txDatagram.socketAddress = target
+                txDatagram.setData(txFrameBuf, 0, frameLen)
+                sock.send(txDatagram)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun buildOutgoingFrame(
@@ -651,6 +768,7 @@ class RelayTunnelClient(
                 // Best-effort priority boost (no-op in JVM unit tests)
             }
             val buf = ByteArray(2048)
+            val rxPlainBuf = ByteArray(2048)
             val pkt = DatagramPacket(buf, buf.size)
             while (running.get() && !sock.isClosed) {
                 try {
@@ -658,7 +776,7 @@ class RelayTunnelClient(
                     sock.receive(pkt)
                     val len = pkt.length
                     if (len < RelayProtocol.WIRE_HEADER_BYTES) continue
-                    handleIncomingDatagram(buf, len)
+                    handleIncomingDatagram(buf, len, rxPlainBuf)
                 } catch (_: SocketTimeoutException) {
                     // Normal periodic wakeup to check `running`
                 } catch (_: Exception) {
@@ -673,22 +791,34 @@ class RelayTunnelClient(
         readerThread = thread
     }
 
-    private fun handleIncomingDatagram(buf: ByteArray, len: Int) {
-        val hdr = WireHeader.unpack(buf, len) ?: return
-        if (hdr.sessionId != sessionId) return
-        val payloadEnd = RelayProtocol.WIRE_HEADER_BYTES + hdr.payloadLen
+    private fun handleIncomingDatagram(buf: ByteArray, len: Int, rxPlainBuf: ByteArray) {
+        // Inline zero-allocation WireHeader parse (avoids allocating WireHeader + AAD ByteArray per packet)
+        if (buf[0] != RelayProtocol.MAGIC_0 || buf[1] != RelayProtocol.MAGIC_1) return
+        val verMsg = buf[2].toInt() and 0xFF
+        val version = (verMsg ushr 4) and 0x0F
+        if (version != RelayProtocol.WIRE_VERSION) return
+        val msgType = verMsg and 0x0F
+        if (msgType !in RelayProtocol.MSG_PROBE_REQ..RelayProtocol.MSG_CONTROL) return
+
+        val flags = buf[3].toInt() and 0x3F
+        val sid = RelayProtocol.getU32(buf, 4)
+        if (sid != sessionId) return
+        val seq = RelayProtocol.getU32(buf, 8)
+        val payloadLen = RelayProtocol.getU16(buf, 12)
+        if (payloadLen > RelayProtocol.MAX_PAYLOAD_BYTES) return
+        val payloadEnd = RelayProtocol.WIRE_HEADER_BYTES + payloadLen
         if (len < payloadEnd) return
 
-        val isEncFrame = (hdr.flags and RelayProtocol.FLAG_ENCRYPTED) != 0
+        val isEncFrame = (flags and RelayProtocol.FLAG_ENCRYPTED) != 0
 
-        if (hdr.msgType == RelayProtocol.MSG_HELLO_ACK) {
+        if (msgType == RelayProtocol.MSG_HELLO_ACK) {
             val waiter = pendingHello ?: return
             if (waiter.expectEncrypted) {
                 if (!isEncFrame) return
                 val encAck = EncryptedHelloAckPayload.unpack(
                     buf,
                     RelayProtocol.WIRE_HEADER_BYTES,
-                    hdr.payloadLen,
+                    payloadLen,
                 )
                 if (encAck != null) {
                     waiter.encryptedAck = encAck
@@ -699,7 +829,7 @@ class RelayTunnelClient(
                 val plainAck = HelloAckPayload.unpack(
                     buf,
                     RelayProtocol.WIRE_HEADER_BYTES,
-                    hdr.payloadLen,
+                    payloadLen,
                 )
                 if (plainAck != null) {
                     waiter.plainAck = plainAck
@@ -709,33 +839,37 @@ class RelayTunnelClient(
             return
         }
 
-        // Decrypt & check Anti-Replay Window if AEAD cipher is active
+        // Zero-allocation decrypt + 2048-packet Anti-Replay Window check directly into rxPlainBuf
         val cipher = sessionCipher
         val plainBytes: ByteArray
         val plainOff: Int
         val plainLen: Int
         if (cipher != null) {
             if (!isEncFrame) return
-            val aad = buf.copyOfRange(0, RelayProtocol.WIRE_HEADER_BYTES)
-            val decrypted = cipher.decryptAndCheckReplay(
-                sessionId = hdr.sessionId,
-                sequence = hdr.sequence,
-                aadHeader = aad,
+            val decryptedLen = cipher.decryptIntoAndCheckReplay(
+                sessionId = sid,
+                sequence = seq,
+                aadBuf = buf,
+                aadOff = 0,
+                aadLen = RelayProtocol.WIRE_HEADER_BYTES,
                 ciphertext = buf,
-                offset = RelayProtocol.WIRE_HEADER_BYTES,
-                length = hdr.payloadLen,
-            ) ?: return
-            plainBytes = decrypted
+                ctOff = RelayProtocol.WIRE_HEADER_BYTES,
+                ctLen = payloadLen,
+                outBuf = rxPlainBuf,
+                outOff = 0,
+            )
+            if (decryptedLen < 0) return
+            plainBytes = rxPlainBuf
             plainOff = 0
-            plainLen = decrypted.size
+            plainLen = decryptedLen
         } else {
             if (isEncFrame) return
             plainBytes = buf
             plainOff = RelayProtocol.WIRE_HEADER_BYTES
-            plainLen = hdr.payloadLen
+            plainLen = payloadLen
         }
 
-        when (hdr.msgType) {
+        when (msgType) {
             RelayProtocol.MSG_PROBE_RESP -> {
                 val resp = ProbeRespPayload.unpack(plainBytes, plainOff, plainLen)
                 if (resp != null) {
@@ -750,22 +884,18 @@ class RelayTunnelClient(
             }
             RelayProtocol.MSG_DATA_PLAIN -> {
                 if (plainLen > 0) {
-                    val payload = if (plainOff == 0 && plainLen == plainBytes.size) {
-                        plainBytes
-                    } else {
-                        plainBytes.copyOfRange(plainOff, plainOff + plainLen)
-                    }
                     rxPacketsCounter.incrementAndGet()
-                    onDownlinkPacket(payload)
+                    val sliceCb = onDownlinkPacketSlice
+                    if (sliceCb != null) {
+                        sliceCb.invoke(plainBytes, plainOff, plainLen)
+                    } else {
+                        onDownlinkPacket(plainBytes.copyOfRange(plainOff, plainOff + plainLen))
+                    }
                 }
             }
             RelayProtocol.MSG_DATA_FEC -> {
                 if (plainLen >= FecFrame.HEADER_SIZE) {
-                    val wireFec = if (plainOff == 0 && plainLen == plainBytes.size) {
-                        plainBytes
-                    } else {
-                        plainBytes.copyOfRange(plainOff, plainOff + plainLen)
-                    }
+                    val wireFec = plainBytes.copyOfRange(plainOff, plainOff + plainLen)
                     val delivered = try {
                         val fecFrame = FecFrame.fromWireBytes(wireFec)
                         synchronized(fecLock) {
@@ -774,9 +904,14 @@ class RelayTunnelClient(
                     } catch (_: Exception) {
                         emptyList()
                     }
+                    val sliceCb = onDownlinkPacketSlice
                     for (pkt in delivered) {
                         rxPacketsCounter.incrementAndGet()
-                        onDownlinkPacket(pkt.payload)
+                        if (sliceCb != null) {
+                            sliceCb.invoke(pkt.payload, 0, pkt.payload.size)
+                        } else {
+                            onDownlinkPacket(pkt.payload)
+                        }
                     }
                 }
             }
@@ -785,6 +920,8 @@ class RelayTunnelClient(
 
     companion object {
         private const val UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024
+        private const val HELLO_MAX_ATTEMPTS = 3
+        private const val HELLO_ATTEMPT_TIMEOUT_MS = 650L
 
         /**
          * Returns `false` for IPv4 TCP segments (including small TCP ACKs) and IPv4 DNS (UDP/53)

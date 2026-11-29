@@ -134,31 +134,40 @@ impl RelayCounters {
     }
 }
 
-fn build_wire_frame(
+fn build_wire_frame_into(
     cipher: Option<&SessionCipher>,
     mut hdr: WireHeader,
     plaintext: &[u8],
-) -> Option<Vec<u8>> {
+    out_buf: &mut [u8],
+) -> Option<usize> {
     if let Some(c) = cipher {
         let ct_len = plaintext.len().checked_add(AEAD_TAG_BYTES)?;
-        if ct_len > MAX_PAYLOAD_BYTES {
+        if ct_len > MAX_PAYLOAD_BYTES || out_buf.len() < WIRE_HEADER_BYTES + ct_len {
             return None;
         }
         hdr.flags |= FLAG_ENCRYPTED;
         hdr.payload_len = ct_len as u16;
         let aad = hdr.pack()?;
-        let ciphertext = c.encrypt(hdr.session_id, hdr.sequence, &aad, plaintext)?;
-        let mut out = Vec::with_capacity(WIRE_HEADER_BYTES + ciphertext.len());
-        out.extend_from_slice(&aad);
-        out.extend_from_slice(&ciphertext);
-        Some(out)
+        out_buf[..WIRE_HEADER_BYTES].copy_from_slice(&aad);
+        let written = c.encrypt_into(
+            hdr.session_id,
+            hdr.sequence,
+            &aad,
+            plaintext,
+            &mut out_buf[WIRE_HEADER_BYTES..],
+        )?;
+        Some(WIRE_HEADER_BYTES + written)
     } else {
-        if plaintext.len() > MAX_PAYLOAD_BYTES {
+        if plaintext.len() > MAX_PAYLOAD_BYTES || out_buf.len() < WIRE_HEADER_BYTES + plaintext.len()
+        {
             return None;
         }
         hdr.flags &= !FLAG_ENCRYPTED;
         hdr.payload_len = plaintext.len() as u16;
-        hdr.frame_bytes(plaintext)
+        let hdr_bytes = hdr.pack()?;
+        out_buf[..WIRE_HEADER_BYTES].copy_from_slice(&hdr_bytes);
+        out_buf[WIRE_HEADER_BYTES..WIRE_HEADER_BYTES + plaintext.len()].copy_from_slice(plaintext);
+        Some(WIRE_HEADER_BYTES + plaintext.len())
     }
 }
 
@@ -518,8 +527,8 @@ impl RelayServer {
             return;
         }
 
-        // Enforce mandatory AEAD encryption when PSK is configured
-        let decrypted_buf: Option<Vec<u8>>;
+        // Enforce mandatory AEAD encryption when PSK is configured (zero-allocation stack decrypt)
+        let mut plain_buf = [0u8; 2048];
         let payload: &[u8] = if self.psk_key.is_some() {
             if !is_encrypted_frame {
                 self.counters
@@ -539,11 +548,12 @@ impl RelayServer {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let Some(plain) = cipher.decrypt_and_check_replay(
+            let Some(plain_len) = cipher.decrypt_into_and_check_replay(
                 hdr.session_id,
                 hdr.sequence,
                 header_bytes,
                 raw_payload,
+                &mut plain_buf,
             ) else {
                 self.counters
                     .auth_or_replay_drops
@@ -551,8 +561,7 @@ impl RelayServer {
                 return;
             };
             sess.touch(peer_addr, now_ms);
-            decrypted_buf = Some(plain);
-            decrypted_buf.as_deref().unwrap()
+            &plain_buf[..plain_len]
         } else {
             if self
                 .sessions
@@ -561,8 +570,6 @@ impl RelayServer {
             {
                 return;
             }
-            decrypted_buf = None;
-            let _ = &decrypted_buf;
             raw_payload
         };
 
@@ -607,9 +614,11 @@ impl RelayServer {
                     pacer_q8: sess.pacer_q8(),
                     fec_mode: fec_mode_to_u8(sess.fec_mode),
                 };
-                if let Some(frame) = build_wire_frame(sess.cipher.as_ref(), resp_hdr, &resp_payload)
+                let mut resp_buf = [0u8; 256];
+                if let Some(len) =
+                    build_wire_frame_into(sess.cipher.as_ref(), resp_hdr, &resp_payload, &mut resp_buf)
                 {
-                    if self.client_socket.send_to(&frame, peer_addr).is_ok() {
+                    if self.client_socket.send_to(&resp_buf[..len], peer_addr).is_ok() {
                         self.counters.tx_frames.fetch_add(1, Ordering::Relaxed);
                         self.counters.probes_served.fetch_add(1, Ordering::Relaxed);
                     }
@@ -629,12 +638,11 @@ impl RelayServer {
             }
             MsgType::DataPlain => {
                 let assigned_ip = sess.assigned_ipv4;
-                let packets = vec![payload.to_vec()];
-                self.dispatch_decoded_uplink(
+                self.dispatch_single_uplink(
                     hdr.session_id,
                     hdr.traffic_tier,
                     assigned_ip,
-                    packets,
+                    payload,
                     &mode,
                     now_ms,
                 );
@@ -824,6 +832,46 @@ impl RelayServer {
             .store(self.sessions.len(), Ordering::Relaxed);
     }
 
+    fn dispatch_single_uplink(
+        &mut self,
+        session_id: u32,
+        tier: TrafficTier,
+        assigned_ipv4: Option<[u8; 4]>,
+        pkt: &[u8],
+        mode: &RelayMode,
+        now_ms: i64,
+    ) {
+        match mode {
+            RelayMode::Echo => {
+                if let Some(sess) = self.sessions.get_mut(session_id) {
+                    sess.downstream.enqueue(tier, pkt.to_vec(), now_ms);
+                }
+            }
+            RelayMode::Forward(upstream_addr) => {
+                self.last_forward_session_id = Some(session_id);
+                if let Some(ref up_sock) = self.upstream_socket {
+                    let _ = up_sock.send_to(pkt, upstream_addr);
+                }
+            }
+            RelayMode::Tun { .. } => {
+                if let Some(ref mut tun_dev) = self.tun_device {
+                    let Some(summary) = parse_ipv4_summary(pkt) else {
+                        return;
+                    };
+                    // Anti-spoofing: source IP must match this session's assigned IPv4
+                    if let Some(expected_ip) = assigned_ipv4 {
+                        if summary.src_ip != expected_ip {
+                            return;
+                        }
+                    }
+                    if tun_dev.write_packet(pkt).is_ok() {
+                        self.counters.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
     fn dispatch_decoded_uplink(
         &mut self,
         session_id: u32,
@@ -833,46 +881,15 @@ impl RelayServer {
         mode: &RelayMode,
         now_ms: i64,
     ) {
-        match mode {
-            RelayMode::Echo => {
-                if let Some(sess) = self.sessions.get_mut(session_id) {
-                    for pkt in packets {
-                        sess.downstream.enqueue(tier, pkt, now_ms);
-                    }
-                }
-            }
-            RelayMode::Forward(upstream_addr) => {
-                self.last_forward_session_id = Some(session_id);
-                if let Some(ref up_sock) = self.upstream_socket {
-                    for pkt in packets {
-                        let _ = up_sock.send_to(&pkt, upstream_addr);
-                    }
-                }
-            }
-            RelayMode::Tun { .. } => {
-                if let Some(ref mut tun_dev) = self.tun_device {
-                    for pkt in packets {
-                        let Some(summary) = parse_ipv4_summary(&pkt) else {
-                            continue;
-                        };
-                        // Anti-spoofing: source IP must match this session's assigned IPv4
-                        if let Some(expected_ip) = assigned_ipv4 {
-                            if summary.src_ip != expected_ip {
-                                continue;
-                            }
-                        }
-                        if tun_dev.write_packet(&pkt).is_ok() {
-                            self.counters.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+        for pkt in packets {
+            self.dispatch_single_uplink(session_id, tier, assigned_ipv4, &pkt, mode, now_ms);
         }
     }
 
     fn drain_all_downstream(&mut self, now_ms: i64) {
         let sock = &self.client_socket;
         let counters = &self.counters;
+        let mut tx_wire_buf = [0u8; 2048];
 
         for sess in self.sessions.iter_mut() {
             let mut budget = 256usize;
@@ -896,9 +913,13 @@ impl RelayServer {
                             pacer_q8: sess.pacer_q8(),
                             fec_mode: fec_mode_to_u8(sess.fec_mode),
                         };
-                        if let Some(bytes) = build_wire_frame(sess.cipher.as_ref(), hdr, &wire_fec)
-                        {
-                            if sock.send_to(&bytes, sess.peer_addr).is_ok() {
+                        if let Some(n) = build_wire_frame_into(
+                            sess.cipher.as_ref(),
+                            hdr,
+                            &wire_fec,
+                            &mut tx_wire_buf,
+                        ) {
+                            if sock.send_to(&tx_wire_buf[..n], sess.peer_addr).is_ok() {
                                 counters.tx_frames.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -915,8 +936,13 @@ impl RelayServer {
                         pacer_q8: sess.pacer_q8(),
                         fec_mode: fec_mode_to_u8(sess.fec_mode),
                     };
-                    if let Some(bytes) = build_wire_frame(sess.cipher.as_ref(), hdr, &pkt.payload) {
-                        if sock.send_to(&bytes, sess.peer_addr).is_ok() {
+                    if let Some(n) = build_wire_frame_into(
+                        sess.cipher.as_ref(),
+                        hdr,
+                        &pkt.payload,
+                        &mut tx_wire_buf,
+                    ) {
+                        if sock.send_to(&tx_wire_buf[..n], sess.peer_addr).is_ok() {
                             counters.tx_frames.fetch_add(1, Ordering::Relaxed);
                         }
                     }
