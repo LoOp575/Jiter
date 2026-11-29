@@ -464,7 +464,7 @@ class RelayTunnelClient(
                     NetworkMonitor.RECENT_FAILURE_WINDOW,
                 )
                 val hardDown = consecutiveProbeFailures >= CONSECUTIVE_PROBE_FAILS_TO_DISCONNECT
-                val fallbackMetrics = if (!hardDown && relayEwma.initialized) {
+                val fallbackMetrics = if (!hardDown && relayEwma.isInitialized) {
                     RouteMetrics(
                         srttMs = relayEwma.srttMs ?: 500.0,
                         jitterMs = relayEwma.jitterMs ?: 0.0,

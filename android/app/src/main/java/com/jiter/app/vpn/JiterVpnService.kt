@@ -377,7 +377,7 @@ class JiterVpnService : VpnService() {
                 submitted += 1
             }
         }
-        val metrics = if (ewma.initialized) {
+        val metrics = if (ewma.isInitialized) {
             RouteMetrics(
                 srttMs = ewma.srttMs ?: return StartupNativeProbe(null, lastCap, submitted),
                 jitterMs = ewma.jitterMs ?: 0.0,
