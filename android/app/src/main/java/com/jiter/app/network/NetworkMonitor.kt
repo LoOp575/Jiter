@@ -17,6 +17,7 @@ data class ProbeSample(
     val estimatedThroughputMbps: Double?,
     val networkType: String,
     val linkCapacityMbps: Double? = null,
+    val recentFailures: Int = 0,
 )
 
 /**
@@ -128,7 +129,7 @@ class NetworkMonitor(
         val linkCapMbps = queryLinkCapacityMbps()
 
         if (netType == "Offline") {
-            val loss = recordProbeOutcome(success = false)
+            val (loss, recentDrops) = recordProbeOutcome(success = false)
             return ProbeSample(
                 timestampMs = nowMs,
                 rttMs = null,
@@ -136,6 +137,7 @@ class NetworkMonitor(
                 estimatedThroughputMbps = null,
                 networkType = netType,
                 linkCapacityMbps = null,
+                recentFailures = recentDrops,
             )
         }
 
@@ -152,7 +154,7 @@ class NetworkMonitor(
                 socketProtector = socketProtector,
             )
         }
-        val loss = recordProbeOutcome(success = rttMs != null)
+        val (loss, recentDrops) = recordProbeOutcome(success = rttMs != null)
         return ProbeSample(
             timestampMs = nowMs,
             rttMs = rttMs,
@@ -160,6 +162,7 @@ class NetworkMonitor(
             estimatedThroughputMbps = passiveMbps,
             networkType = netType,
             linkCapacityMbps = linkCapMbps,
+            recentFailures = recentDrops,
         )
     }
 
@@ -189,12 +192,14 @@ class NetworkMonitor(
         }
     }
 
-    private fun recordProbeOutcome(success: Boolean): Double = synchronized(recentProbes) {
+    private fun recordProbeOutcome(success: Boolean): Pair<Double, Int> = synchronized(recentProbes) {
         if (recentProbes.size >= LOSS_WINDOW_SIZE) {
             recentProbes.removeFirst()
         }
         recentProbes.addLast(success)
-        computeWindowLossPct(recentProbes, LOSS_WINDOW_SIZE)
+        val loss = computeWindowLossPct(recentProbes, LOSS_WINDOW_SIZE)
+        val recentDrops = countRecentFailures(recentProbes, RECENT_FAILURE_WINDOW)
+        loss to recentDrops
     }
 
     private fun samplePassiveThroughputMbps(nowElapsedMs: Long): Double? {
@@ -272,7 +277,21 @@ class NetworkMonitor(
         const val DEFAULT_PROBE_TIMEOUT_MS = 1_500
         const val FALLBACK_PROBE_TIMEOUT_MS = 1_200
         const val LOSS_WINDOW_SIZE = 25
+        const val RECENT_FAILURE_WINDOW = 6
         private const val MAX_SANE_LINK_KBPS = 10_000_000 // 10 Gbps upper sanity bound
+
+        internal fun countRecentFailures(
+            outcomes: List<Boolean>,
+            tailSize: Int = RECENT_FAILURE_WINDOW,
+        ): Int {
+            if (outcomes.isEmpty() || tailSize <= 0) return 0
+            val start = (outcomes.size - tailSize).coerceAtLeast(0)
+            var drops = 0
+            for (i in start until outcomes.size) {
+                if (!outcomes[i]) drops += 1
+            }
+            return drops
+        }
 
         /**
          * Computes rolling probe loss percentage over `windowSize` (default 25):

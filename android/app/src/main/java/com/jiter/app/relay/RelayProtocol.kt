@@ -36,6 +36,7 @@ object RelayProtocol {
 
     const val PROBE_REQ_BYTES = 12
     const val PROBE_RESP_BYTES = 24
+    const val PROBE_RESP_EXTENDED_BYTES = 28
     const val HELLO_REQ_BYTES = 8
     const val HELLO_ACK_BYTES = 12
     const val POLICY_SYNC_BYTES = 8
@@ -49,6 +50,7 @@ object RelayProtocol {
     const val RELAY_CAP_FORWARD_UDP = 1 shl 2
     const val RELAY_CAP_AEAD_CHACHA20 = 1 shl 3
     const val RELAY_CAP_TUN_NAT = 1 shl 4
+    const val RELAY_CAP_EGRESS_PROBE = 1 shl 5
 
     fun pacerRatioToQ8(ratio: Double): Int {
         if (!ratio.isFinite() || ratio <= 0.0) return 0
@@ -248,14 +250,23 @@ data class ProbeRespPayload(
     val relayFecRecovered: Long,
     val relayPacerQ8: Int,
     val relayFecMode: Int,
+    val relayEgressRttUs: Long = 0L,
 ) {
     val relayRxLossPct: Double get() = relayRxLossBps / 100.0
     val relayQueueMs: Double get() = relayQueueUs / 1000.0
+    val relayEgressRttMs: Double get() = relayEgressRttUs / 1000.0
 
     companion object {
         fun unpack(buf: ByteArray, offset: Int, len: Int): ProbeRespPayload? {
             if (len < RelayProtocol.PROBE_RESP_BYTES || offset + RelayProtocol.PROBE_RESP_BYTES > buf.size) {
                 return null
+            }
+            val egressUs = if (len >= RelayProtocol.PROBE_RESP_EXTENDED_BYTES &&
+                offset + RelayProtocol.PROBE_RESP_EXTENDED_BYTES <= buf.size
+            ) {
+                RelayProtocol.getU32(buf, offset + 24).toLong() and 0xFFFF_FFFFL
+            } else {
+                0L
             }
             return ProbeRespPayload(
                 echoTxUs = RelayProtocol.getU64(buf, offset),
@@ -264,6 +275,7 @@ data class ProbeRespPayload(
                 relayFecRecovered = RelayProtocol.getU32(buf, offset + 16).toLong() and 0xFFFF_FFFFL,
                 relayPacerQ8 = RelayProtocol.getU16(buf, offset + 20),
                 relayFecMode = RelayProtocol.getU16(buf, offset + 22),
+                relayEgressRttUs = egressUs,
             )
         }
     }

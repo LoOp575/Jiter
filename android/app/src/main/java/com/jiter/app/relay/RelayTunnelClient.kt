@@ -9,6 +9,7 @@ import com.jiter.app.engine.InterleavedXorFecDecoder
 import com.jiter.app.engine.InterleavedXorFecEncoder
 import com.jiter.app.engine.RouteMetrics
 import com.jiter.app.engine.TrafficProfile
+import com.jiter.app.network.NetworkMonitor
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -27,6 +28,9 @@ data class RelayProbeResult(
     val routeMetrics: RouteMetrics?,
     val relayRegion: String?,
     val relayFecRecovered: Long,
+    val leg1RttMs: Double? = null,
+    val leg2EgressRttMs: Double? = null,
+    val recentFailures: Int = 0,
 )
 
 data class RelayDataStats(
@@ -38,6 +42,8 @@ data class RelayDataStats(
     val txPackets: Long,
     val rxPackets: Long,
     val fecRecoveredTotal: Long,
+    val relayLeg1RttMs: Double? = null,
+    val relayLeg2RttMs: Double? = null,
 )
 
 /**
@@ -114,6 +120,12 @@ class RelayTunnelClient(
 
     private val relayEwmaLock = Any()
     private val relayEwma = BitwiseEwmaEstimator()
+    private val relayProbeWindow = ArrayDeque<Boolean>(PROBE_LOSS_WINDOW_SIZE)
+    private var consecutiveProbeFailures: Int = 0
+    @Volatile
+    private var lastLeg1RttMs: Double? = null
+    @Volatile
+    private var lastLeg2RttMs: Double? = null
 
     private class PendingHello(val expectEncrypted: Boolean) {
         val latch = CountDownLatch(1)
@@ -219,7 +231,13 @@ class RelayTunnelClient(
             txPacketsCounter.set(0L)
             rxPacketsCounter.set(0L)
             remoteFecRecovered.set(0L)
-            synchronized(relayEwmaLock) { relayEwma.reset() }
+            synchronized(relayEwmaLock) {
+                relayEwma.reset()
+                relayProbeWindow.clear()
+                consecutiveProbeFailures = 0
+            }
+            lastLeg1RttMs = null
+            lastLeg2RttMs = null
             synchronized(fecLock) {
                 downlinkFecDecoder.reset()
                 activeUplinkFecMode = FecMode.OFF
@@ -367,8 +385,12 @@ class RelayTunnelClient(
     }
 
     /**
-     * Measures real Relay RTT, uplink loss, queue delay, and recovered FEC packets
-     * via `PROBE_REQ -> PROBE_RESP`, returning `RouteMetrics` for Formula #1 route selection.
+     * Measures real Relay 2-hop RTT (`Leg 1: client -> VPS` + `Leg 2: VPS -> 1.1.1.1` when
+     * reported by Patch 5 `PROBE_RESP`), rolling 25-probe loss + server uplink loss, queue delay,
+     * and recovered FEC packets, returning `RouteMetrics` for Formula #1 route selection.
+     *
+     * Patch 4 tolerance: performs 1 fast UDP retry on first timeout and tolerates isolated
+     * single-probe drops via a 25-probe rolling window before declaring the tunnel disconnected.
      */
     fun probeRelay(
         profile: TrafficProfile,
@@ -380,67 +402,139 @@ class RelayTunnelClient(
         }
 
         val nowMs = clockMs()
-        val txUs = System.nanoTime() / 1_000L
-        val sentNs = System.nanoTime()
-        val waiter = PendingProbe(txUs = txUs, sentNs = sentNs)
-        pendingProbe = waiter
+        var matchedResp: ProbeRespPayload? = null
+        var matchedSentNs = 0L
+        var matchedRecvNs = 0L
 
-        val reqPayload = ProbeReqPayload(
-            clientTxUs = txUs,
-            profileId = profile.ordinal,
-        ).pack()
+        for (attempt in 1..PROBE_MAX_ATTEMPTS) {
+            val txUs = System.nanoTime() / 1_000L
+            val sentNs = System.nanoTime()
+            val waiter = PendingProbe(txUs = txUs, sentNs = sentNs)
+            pendingProbe = waiter
 
-        val frame = buildOutgoingFrame(
-            msgType = RelayProtocol.MSG_PROBE_REQ,
-            tier = RelayProtocol.TIER_GAME,
-            extraFlags = 0,
-            pacerQ8 = RelayProtocol.pacerRatioToQ8(bgPacerRatio),
-            wireFecMode = RelayProtocol.fecModeToWireByte(fecMode),
-            plaintext = reqPayload,
-        )
+            val reqPayload = ProbeReqPayload(
+                clientTxUs = txUs,
+                profileId = profile.ordinal,
+            ).pack()
 
-        if (frame == null || !sendRawFrame(frame)) {
+            val frame = buildOutgoingFrame(
+                msgType = RelayProtocol.MSG_PROBE_REQ,
+                tier = RelayProtocol.TIER_GAME,
+                extraFlags = 0,
+                pacerQ8 = RelayProtocol.pacerRatioToQ8(bgPacerRatio),
+                wireFecMode = RelayProtocol.fecModeToWireByte(fecMode),
+                plaintext = reqPayload,
+            )
+
+            if (frame == null || !sendRawFrame(frame)) {
+                pendingProbe = null
+                break
+            }
+
+            val gotResp = try {
+                waiter.latch.await(PROBE_ATTEMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
             pendingProbe = null
-            connectedFlag.set(false)
-            return RelayProbeResult(false, null, null, relayRegion, remoteFecRecovered.get())
+
+            val resp = waiter.resp
+            if (gotResp && resp != null) {
+                matchedResp = resp
+                matchedSentNs = waiter.sentNs
+                matchedRecvNs = waiter.recvNs
+                break
+            }
         }
 
-        val gotResp = try {
-            waiter.latch.await(800L, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            false
-        }
-        pendingProbe = null
-
-        val resp = waiter.resp
-        if (!gotResp || resp == null) {
-            connectedFlag.set(false)
-            return RelayProbeResult(false, null, null, relayRegion, remoteFecRecovered.get())
+        val resp = matchedResp
+        if (resp == null) {
+            val (disconnected, recentDrops, degradedMetrics) = synchronized(relayEwmaLock) {
+                if (relayProbeWindow.size >= PROBE_LOSS_WINDOW_SIZE) {
+                    relayProbeWindow.removeFirst()
+                }
+                relayProbeWindow.addLast(false)
+                consecutiveProbeFailures += 1
+                val clientLossPct = NetworkMonitor.computeWindowLossPct(
+                    relayProbeWindow,
+                    PROBE_LOSS_WINDOW_SIZE,
+                )
+                val drops = NetworkMonitor.countRecentFailures(
+                    relayProbeWindow,
+                    NetworkMonitor.RECENT_FAILURE_WINDOW,
+                )
+                val hardDown = consecutiveProbeFailures >= CONSECUTIVE_PROBE_FAILS_TO_DISCONNECT
+                val fallbackMetrics = if (!hardDown && relayEwma.initialized) {
+                    RouteMetrics(
+                        srttMs = relayEwma.srttMs ?: 500.0,
+                        jitterMs = relayEwma.jitterMs ?: 0.0,
+                        lossPct = clientLossPct,
+                        bufferbloatMs = relayEwma.bufferbloatMs ?: 0.0,
+                    )
+                } else {
+                    null
+                }
+                Triple(hardDown, drops, fallbackMetrics)
+            }
+            if (disconnected) {
+                connectedFlag.set(false)
+            }
+            return RelayProbeResult(
+                reachable = !disconnected,
+                rttMs = degradedMetrics?.srttMs,
+                routeMetrics = degradedMetrics,
+                relayRegion = relayRegion,
+                relayFecRecovered = remoteFecRecovered.get(),
+                leg1RttMs = lastLeg1RttMs,
+                leg2EgressRttMs = lastLeg2RttMs,
+                recentFailures = recentDrops,
+            )
         }
 
         connectedFlag.set(true)
-        val rttMs = ((waiter.recvNs - waiter.sentNs).coerceAtLeast(100_000L)) / 1_000_000.0
+        val leg1Ms = ((matchedRecvNs - matchedSentNs).coerceAtLeast(100_000L)) / 1_000_000.0
+        val leg2Ms = if (resp.relayEgressRttUs > 0L) resp.relayEgressRttMs else 0.0
+        val total2HopRttMs = leg1Ms + leg2Ms
+        lastLeg1RttMs = leg1Ms
+        lastLeg2RttMs = if (leg2Ms > 0.0) leg2Ms else null
         remoteFecRecovered.set(resp.relayFecRecovered)
 
-        val metrics = synchronized(relayEwmaLock) {
-            relayEwma.update(rttMs, nowMs)
-            val srtt = relayEwma.srttMs ?: rttMs
+        val (metrics, recentDrops) = synchronized(relayEwmaLock) {
+            if (relayProbeWindow.size >= PROBE_LOSS_WINDOW_SIZE) {
+                relayProbeWindow.removeFirst()
+            }
+            relayProbeWindow.addLast(true)
+            consecutiveProbeFailures = 0
+            val clientLossPct = NetworkMonitor.computeWindowLossPct(
+                relayProbeWindow,
+                PROBE_LOSS_WINDOW_SIZE,
+            )
+            val drops = NetworkMonitor.countRecentFailures(
+                relayProbeWindow,
+                NetworkMonitor.RECENT_FAILURE_WINDOW,
+            )
+            relayEwma.update(total2HopRttMs, nowMs)
+            val srtt = relayEwma.srttMs ?: total2HopRttMs
             val jitter = relayEwma.jitterMs ?: 0.0
             val bloat = maxOf(relayEwma.bufferbloatMs ?: 0.0, resp.relayQueueMs)
+            val combinedLoss = maxOf(clientLossPct, resp.relayRxLossPct)
             RouteMetrics(
                 srttMs = srtt,
                 jitterMs = jitter,
-                lossPct = resp.relayRxLossPct,
+                lossPct = combinedLoss,
                 bufferbloatMs = bloat,
-            )
+            ) to drops
         }
 
         return RelayProbeResult(
             reachable = true,
-            rttMs = rttMs,
+            rttMs = total2HopRttMs,
             routeMetrics = metrics,
             relayRegion = relayRegion,
             relayFecRecovered = resp.relayFecRecovered,
+            leg1RttMs = leg1Ms,
+            leg2EgressRttMs = if (leg2Ms > 0.0) leg2Ms else null,
+            recentFailures = recentDrops,
         )
     }
 
@@ -561,6 +655,8 @@ class RelayTunnelClient(
             txPackets = txPacketsCounter.get(),
             rxPackets = rxPacketsCounter.get(),
             fecRecoveredTotal = localRecovered + remoteFecRecovered.get(),
+            relayLeg1RttMs = lastLeg1RttMs,
+            relayLeg2RttMs = lastLeg2RttMs,
         )
     }
 
@@ -616,6 +712,13 @@ class RelayTunnelClient(
         assignedIpv4Internal = null
         relayCapsInternal = 0
         sessionId = 0
+        lastLeg1RttMs = null
+        lastLeg2RttMs = null
+        synchronized(relayEwmaLock) {
+            relayEwma.reset()
+            relayProbeWindow.clear()
+            consecutiveProbeFailures = 0
+        }
     }
 
     /**
@@ -922,6 +1025,10 @@ class RelayTunnelClient(
         private const val UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024
         private const val HELLO_MAX_ATTEMPTS = 3
         private const val HELLO_ATTEMPT_TIMEOUT_MS = 650L
+        private const val PROBE_MAX_ATTEMPTS = 2
+        private const val PROBE_ATTEMPT_TIMEOUT_MS = 500L
+        private const val PROBE_LOSS_WINDOW_SIZE = NetworkMonitor.LOSS_WINDOW_SIZE
+        private const val CONSECUTIVE_PROBE_FAILS_TO_DISCONNECT = 3
 
         /**
          * Returns `false` for IPv4 TCP segments (including small TCP ACKs) and IPv4 DNS (UDP/53)
