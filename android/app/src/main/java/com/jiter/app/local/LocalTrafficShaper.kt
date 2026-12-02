@@ -419,6 +419,7 @@ class LocalTrafficShaper(
                     configureBlocking(false)
                     val datagramSocket = socket()
                     if (!protectDatagram(datagramSocket)) {
+                        closeQuietly(this)
                         throw java.io.IOException("VpnService.protect rejected UDP socket")
                     }
                     // If the selected network vanished between selection and bind, retain the
@@ -528,6 +529,7 @@ class LocalTrafficShaper(
                     // Best-effort OS socket buffer hint
                 }
                 if (!protectStream(sock)) {
+                    closeQuietly(this)
                     throw java.io.IOException("VpnService.protect rejected TCP socket")
                 }
                 bindSelectedStreamNetwork(sock)
