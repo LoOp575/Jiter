@@ -2,6 +2,7 @@ package com.jiter.app.vpn
 
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -33,7 +34,10 @@ import com.jiter.app.engine.SessionState
 import com.jiter.app.engine.TrafficProfile
 import com.jiter.app.local.LocalTcpNativeBridge
 import com.jiter.app.local.LocalTrafficShaper
+import com.jiter.app.network.NetworkDiscovery
 import com.jiter.app.network.NetworkMonitor
+import com.jiter.app.network.PhysicalNetworkProbe
+import com.jiter.app.network.PhysicalRouteProbeSnapshot
 import com.jiter.app.notification.StatusNotification
 import com.jiter.app.relay.ControlPlaneClient
 import com.jiter.app.relay.RelayProtocol
@@ -52,6 +56,7 @@ import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -77,6 +82,10 @@ class JiterVpnService : VpnService() {
 
     private lateinit var statusNotification: StatusNotification
     private lateinit var networkMonitor: NetworkMonitor
+    private lateinit var networkDiscovery: NetworkDiscovery
+    private val physicalNetworkProbe = PhysicalNetworkProbe()
+    private val physicalProbeSnapshots = ConcurrentHashMap<Long, PhysicalRouteProbeSnapshot>()
+    private var physicalProbeJob: Job? = null
     private lateinit var appContextDetector: AppContextDetector
     private lateinit var uidFlowClassifier: UidFlowClassifier
     private lateinit var trafficAutoProfileDetector: TrafficAutoProfileDetector
@@ -152,6 +161,9 @@ class JiterVpnService : VpnService() {
             context = this,
             initialProbeHost = activeConfig.probeHost,
             initialProbePort = activeConfig.probePort,
+        )
+        networkDiscovery = NetworkDiscovery(
+            getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager,
         )
         appContextDetector = AppContextDetector(this)
         uidFlowClassifier = UidFlowClassifier(this)
@@ -663,12 +675,69 @@ class JiterVpnService : VpnService() {
             }
         }
 
+        startPhysicalNetworkDiscoveryAndProbes()
+
         startTunDataPlaneThread(pfd)
 
         runClosedLoopMonitor(
             initialFallbackWarning = startupNote,
             preWarmedStartup = startupNativeSamples >= STARTUP_PARALLEL_PROBES,
         )
+    }
+
+    /**
+     * Starts observation-only physical route sensing while GO is active.
+     * Each probe socket is protected from this VPN and bound to its own Android Network.
+     * Results are retained in memory for the next route-engine integration stage.
+     */
+    private fun startPhysicalNetworkDiscoveryAndProbes() {
+        try {
+            networkDiscovery.start { snapshot ->
+                val liveHandles = snapshot.mapTo(HashSet()) { it.networkHandle }
+                physicalProbeSnapshots.keys.removeIf { it !in liveHandles }
+            }
+        } catch (_: SecurityException) {
+            return
+        } catch (_: RuntimeException) {
+            return
+        }
+
+        physicalProbeJob?.cancel()
+        physicalProbeJob = serviceScope.launch(Dispatchers.IO) {
+            while (isActive && isRunning) {
+                val candidates = networkDiscovery.snapshot()
+                    .filter { it.isPotentialRoute }
+
+                for (candidate in candidates) {
+                    if (!isActive || !isRunning) break
+                    val network = networkDiscovery.getNetwork(candidate.networkHandle) ?: continue
+                    val config = activeConfig
+                    val sample = physicalNetworkProbe.probe(
+                        network = network,
+                        routeId = candidate.networkHandle,
+                        host = config.probeHost,
+                        port = config.probePort,
+                        timeoutMs = PhysicalNetworkProbe.DEFAULT_TIMEOUT_MS,
+                        protectSocket = { socket -> protect(socket) },
+                    )
+                    physicalProbeSnapshots[candidate.networkHandle] = sample
+                }
+
+                delay(PHYSICAL_ROUTE_PROBE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopPhysicalNetworkDiscoveryAndProbes() {
+        physicalProbeJob?.cancel()
+        physicalProbeJob = null
+        try {
+            networkDiscovery.stop()
+        } catch (_: RuntimeException) {
+            // Network observation must never block VPN teardown.
+        }
+        physicalNetworkProbe.clear()
+        physicalProbeSnapshots.clear()
     }
 
     /**
@@ -1575,6 +1644,7 @@ class JiterVpnService : VpnService() {
         hybridArbiter.reset()
         sessionJob?.cancel()
         sessionJob = null
+        stopPhysicalNetworkDiscoveryAndProbes()
         networkMonitor.stopObservingNetwork()
         trafficAutoProfileDetector.reset()
         uidFlowClassifier.clearCache()
@@ -1631,6 +1701,7 @@ class JiterVpnService : VpnService() {
         private const val LOCAL_SHAPER_MTU = 1500
         private const val DOWNLINK_STAT_BATCH_PACKETS = 16
         private const val STARTUP_PARALLEL_PROBES = 2
+        private const val PHYSICAL_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val STARTUP_PARALLEL_PROBE_GAP_MS = 100L
         private const val STANDBY_RECONNECT_BACKOFF_MS = 15_000L
         private const val STARTUP_WARMUP_EXTRA_PROBES = 2
