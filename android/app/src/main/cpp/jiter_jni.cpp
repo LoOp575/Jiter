@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "jiter_packet.h"
 #include "jiter_packet_pool.hpp"
@@ -230,6 +231,123 @@ Java_com_jiter_app_bridge_NativeEngineBridge_nativeStepMath(
     (void)alt_jitter_ms;
     (void)alt_loss_pct;
     (void)alt_bloat_ms;
+    return JNI_FALSE;
+#endif
+}
+
+
+JNIEXPORT jlong JNICALL
+Java_com_jiter_app_bridge_NativeEngineBridge_nativeCreatePhysicalRouteSelector(
+    JNIEnv* env, jobject thiz
+) {
+    (void)env; (void)thiz;
+#if JITER_HAS_RUST_MATH
+    if (jiter_route_selector_abi_version() != JITER_ROUTE_SELECTOR_ABI_VERSION) return 0;
+    auto* handle = jiter_route_selector_create();
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(handle));
+#else
+    return 0;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_jiter_app_bridge_NativeEngineBridge_nativeDestroyPhysicalRouteSelector(
+    JNIEnv* env, jobject thiz, jlong handle
+) {
+    (void)env; (void)thiz;
+#if JITER_HAS_RUST_MATH
+    if (handle != 0) {
+        auto* selector = reinterpret_cast<JiterRouteSelectorHandle*>(static_cast<uintptr_t>(handle));
+        jiter_route_selector_destroy(selector);
+    }
+#else
+    (void)handle;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_jiter_app_bridge_NativeEngineBridge_nativeSelectPhysicalRoutes(
+    JNIEnv* env, jobject thiz, jlong handle,
+    jlongArray route_ids, jintArray flags, jdoubleArray metrics,
+    jintArray sample_counts, jlongArray last_probe_ms,
+    jint profile_id, jlong now_ms, jlong max_metric_age_ms,
+    jlongArray out_longs, jdoubleArray out_doubles
+) {
+    (void)thiz;
+#if JITER_HAS_RUST_MATH
+    if (handle == 0 || route_ids == nullptr || flags == nullptr || metrics == nullptr ||
+        sample_counts == nullptr || last_probe_ms == nullptr || out_longs == nullptr ||
+        out_doubles == nullptr) return JNI_FALSE;
+
+    const jsize count = env->GetArrayLength(route_ids);
+    if (count < 0 || count > 32 ||
+        env->GetArrayLength(flags) != count ||
+        env->GetArrayLength(metrics) != count * 6 ||
+        env->GetArrayLength(sample_counts) != count ||
+        env->GetArrayLength(last_probe_ms) != count ||
+        env->GetArrayLength(out_longs) < 6 ||
+        env->GetArrayLength(out_doubles) < 3) return JNI_FALSE;
+
+    std::vector<jlong> ids(static_cast<size_t>(count));
+    std::vector<jint> route_flags(static_cast<size_t>(count));
+    std::vector<jdouble> metric_values(static_cast<size_t>(count) * 6);
+    std::vector<jint> samples(static_cast<size_t>(count));
+    std::vector<jlong> timestamps(static_cast<size_t>(count));
+    if (count > 0) {
+        env->GetLongArrayRegion(route_ids, 0, count, ids.data());
+        env->GetIntArrayRegion(flags, 0, count, route_flags.data());
+        env->GetDoubleArrayRegion(metrics, 0, count * 6, metric_values.data());
+        env->GetIntArrayRegion(sample_counts, 0, count, samples.data());
+        env->GetLongArrayRegion(last_probe_ms, 0, count, timestamps.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+    }
+
+    std::vector<JiterPhysicalRouteInput> inputs(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        const jint f = route_flags[static_cast<size_t>(i)];
+        const size_t m = static_cast<size_t>(i) * 6;
+        auto& item = inputs[static_cast<size_t>(i)];
+        item.route_id = static_cast<uint64_t>(ids[static_cast<size_t>(i)]);
+        item.available = (f & (1 << 0)) ? 1u : 0u;
+        item.validated = (f & (1 << 1)) ? 1u : 0u;
+        item.is_vpn = (f & (1 << 2)) ? 1u : 0u;
+        item.has_packet_loss = (f & (1 << 3)) ? 1u : 0u;
+        item.has_bufferbloat = (f & (1 << 4)) ? 1u : 0u;
+        item.has_bandwidth = (f & (1 << 5)) ? 1u : 0u;
+        item.packet_loss_pct = metric_values[m + 0];
+        item.bufferbloat_ms = metric_values[m + 1];
+        item.bandwidth_mbps = metric_values[m + 2];
+        item.srtt_ms = metric_values[m + 3];
+        item.jitter_ms = metric_values[m + 4];
+        item.probe_failure_pct = metric_values[m + 5];
+        item.sample_count = static_cast<uint32_t>(std::max(0, samples[static_cast<size_t>(i)]));
+        item.last_probe_ms = static_cast<int64_t>(timestamps[static_cast<size_t>(i)]);
+    }
+
+    auto* selector = reinterpret_cast<JiterRouteSelectorHandle*>(static_cast<uintptr_t>(handle));
+    JiterPhysicalRouteOutput output{};
+    if (jiter_route_selector_select(selector, inputs.data(), inputs.size(),
+            static_cast<uint32_t>(profile_id), static_cast<int64_t>(now_ms),
+            static_cast<int64_t>(max_metric_age_ms), &output) == 0) return JNI_FALSE;
+
+    const jlong out_l[6] = {
+        static_cast<jlong>(output.has_selection),
+        static_cast<jlong>(output.switched),
+        static_cast<jlong>(output.reason_code),
+        static_cast<jlong>(output.selected_route_id),
+        static_cast<jlong>(output.candidate_count),
+        static_cast<jlong>(output.abi_version),
+    };
+    const jdouble out_d[3] = {
+        output.selected_cost, output.quality_score, output.confidence,
+    };
+    env->SetLongArrayRegion(out_longs, 0, 6, out_l);
+    env->SetDoubleArrayRegion(out_doubles, 0, 3, out_d);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+#else
+    (void)handle; (void)route_ids; (void)flags; (void)metrics; (void)sample_counts;
+    (void)last_probe_ms; (void)profile_id; (void)now_ms; (void)max_metric_age_ms;
+    (void)out_longs; (void)out_doubles;
     return JNI_FALSE;
 #endif
 }
