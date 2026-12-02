@@ -13,6 +13,7 @@ pub mod fec;
 pub mod ffi;
 pub mod local_tcp;
 pub mod scoring;
+pub mod route_intelligence;
 
 #[cfg(test)]
 mod tests {
