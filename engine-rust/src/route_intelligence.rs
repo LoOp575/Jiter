@@ -77,12 +77,12 @@ pub struct RouteDecision {
 }
 
 #[derive(Debug, Clone)]
-pub struct PacketLossWindow {
+pub struct ProbeFailureWindow {
     capacity: usize,
     outcomes: VecDeque<bool>,
 }
 
-impl PacketLossWindow {
+impl ProbeFailureWindow {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -480,17 +480,17 @@ mod tests {
 
     #[test]
     fn packet_loss_window_is_bounded_and_calculates_percentage() {
-        let mut loss = PacketLossWindow::new(4);
-        loss.record(true);
-        loss.record(false);
-        loss.record(true);
-        loss.record(false);
-        assert_eq!(loss.loss_pct(), Some(50.0));
-        loss.record(true);
-        assert_eq!(loss.samples(), 4);
-        assert_eq!(loss.loss_pct(), Some(50.0));
-        loss.reset();
-        assert_eq!(loss.loss_pct(), None);
+        let mut failures = ProbeFailureWindow::new(4);
+        failures.record(true);
+        failures.record(false);
+        failures.record(true);
+        failures.record(false);
+        assert_eq!(failures.failure_pct(), Some(50.0));
+        failures.record(true);
+        assert_eq!(failures.samples(), 4);
+        assert_eq!(failures.failure_pct(), Some(50.0));
+        failures.reset();
+        assert_eq!(failures.failure_pct(), None);
     }
 
     #[test]
