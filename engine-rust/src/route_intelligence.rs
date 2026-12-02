@@ -102,7 +102,7 @@ impl ProbeFailureWindow {
         self.outcomes.len()
     }
 
-    pub fn loss_pct(&self) -> Option<f64> {
+    pub fn failure_pct(&self) -> Option<f64> {
         if self.outcomes.is_empty() {
             return None;
         }
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn packet_loss_window_is_bounded_and_calculates_percentage() {
+    fn probe_failure_window_is_bounded_and_calculates_percentage() {
         let mut failures = ProbeFailureWindow::new(4);
         failures.record(true);
         failures.record(false);
