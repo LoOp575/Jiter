@@ -13,6 +13,8 @@ import androidx.core.app.ServiceCompat
 import com.jiter.app.BuildConfig
 import com.jiter.app.bridge.EngineAdapter
 import com.jiter.app.bridge.NativeEngineBridge
+import com.jiter.app.bridge.PhysicalRouteSelectorBridge
+import com.jiter.app.bridge.PhysicalRouteSelection
 import com.jiter.app.config.BackendConfig
 import com.jiter.app.config.BackendConfigStore
 import com.jiter.app.config.FailurePolicy
@@ -86,6 +88,10 @@ class JiterVpnService : VpnService() {
     private lateinit var networkDiscovery: NetworkDiscovery
     private val physicalNetworkProbe = PhysicalNetworkProbe()
     private val physicalProbeSnapshots = ConcurrentHashMap<Long, PhysicalRouteProbeSnapshot>()
+    @Volatile
+    private var physicalRouteSelector: PhysicalRouteSelectorBridge? = null
+    @Volatile
+    private var lastPhysicalRouteSelection: PhysicalRouteSelection? = null
     private val physicalProbeGeneration = AtomicLong(0L)
     private var physicalProbeJob: Job? = null
     private lateinit var appContextDetector: AppContextDetector
@@ -693,6 +699,9 @@ class JiterVpnService : VpnService() {
      * Results are retained in memory for the next route-engine integration stage.
      */
     private fun startPhysicalNetworkDiscoveryAndProbes() {
+        physicalRouteSelector?.close()
+        physicalRouteSelector = PhysicalRouteSelectorBridge().takeIf { it.isAvailable }
+        lastPhysicalRouteSelection = null
         try {
             networkDiscovery.start { snapshot ->
                 val liveHandles = snapshot.mapTo(HashSet()) { it.networkHandle }
@@ -729,6 +738,15 @@ class JiterVpnService : VpnService() {
                     physicalProbeSnapshots[candidate.networkHandle] = sample
                 }
 
+                if (isActive && isRunning && generation == physicalProbeGeneration.get()) {
+                    val profile = manualProfileOverride ?: SessionStore.snapshot.value.activeProfile
+                    lastPhysicalRouteSelection = physicalRouteSelector?.select(
+                        candidates = candidates,
+                        snapshots = physicalProbeSnapshots,
+                        profile = profile,
+                        nowMs = SystemClock.elapsedRealtime(),
+                    )
+                }
                 delay(PHYSICAL_ROUTE_PROBE_INTERVAL_MS)
             }
         }
@@ -736,6 +754,9 @@ class JiterVpnService : VpnService() {
 
     private fun stopPhysicalNetworkDiscoveryAndProbes() {
         physicalProbeGeneration.incrementAndGet()
+        physicalRouteSelector?.close()
+        physicalRouteSelector = null
+        lastPhysicalRouteSelection = null
         physicalProbeJob?.cancel()
         physicalProbeJob = null
         try {
