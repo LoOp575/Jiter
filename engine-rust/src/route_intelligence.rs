@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::scoring::{evaluate_linear_cost, TrafficProfile};
+use crate::scoring::TrafficProfile;
 
 pub const DEFAULT_MAX_METRIC_AGE_MS: i64 = 10_000;
 pub const DEFAULT_ROUTE_COOLDOWN_MS: i64 = 5_000;
