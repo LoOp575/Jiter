@@ -259,7 +259,7 @@ impl RouteGraph {
         loop {
             let current = nodes
                 .iter()
-                .filter(|node| !visited.contains(node))
+                .filter(|node| !visited.contains(*node))
                 .filter_map(|node| distances.get(node).map(|distance| (*node, *distance)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|entry| entry.0)?;
