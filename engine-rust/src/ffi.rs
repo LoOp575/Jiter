@@ -10,6 +10,7 @@ use crate::controller::{AdaptiveController, RouteMetrics};
 use crate::ewma::BitwiseEwmaEstimator;
 use crate::local_tcp::{IngestOutcome, LocalTcpStack};
 use crate::scoring::TrafficProfile;
+use crate::route_intelligence::{PhysicalRouteCandidate, PhysicalRouteMetrics, PhysicalRouteSelector, RouteDecisionReason};
 
 pub const ENGINE_ABI_VERSION: u32 = 1;
 
@@ -363,4 +364,149 @@ pub unsafe extern "C" fn jiter_local_tcp_stats(
             *p = st.app_tx_bytes;
         }
     }));
+}
+
+
+// Physical route selector C-ABI. Decision-only: never changes Android routes or TUN.
+pub const ROUTE_SELECTOR_ABI_VERSION: u32 = 1;
+const MAX_PHYSICAL_ROUTE_CANDIDATES: usize = 32;
+pub struct JiterRouteSelectorHandle { selector: PhysicalRouteSelector }
+
+#[repr(C)]
+pub struct JiterPhysicalRouteInput {
+    pub route_id: u64,
+    pub available: u8,
+    pub validated: u8,
+    pub is_vpn: u8,
+    pub has_packet_loss: u8,
+    pub packet_loss_pct: f64,
+    pub has_bufferbloat: u8,
+    pub bufferbloat_ms: f64,
+    pub has_bandwidth: u8,
+    pub bandwidth_mbps: f64,
+    pub srtt_ms: f64,
+    pub jitter_ms: f64,
+    pub probe_failure_pct: f64, // TCP connect probe failures, NOT packet loss
+    pub sample_count: u32,
+    pub last_probe_ms: i64,
+}
+
+#[repr(C)]
+pub struct JiterPhysicalRouteOutput {
+    pub has_selection: u8,
+    pub switched: u8,
+    pub reason_code: u32,
+    pub selected_route_id: u64,
+    pub selected_cost: f64,
+    pub quality_score: f64,
+    pub confidence: f64,
+    pub candidate_count: u32,
+    pub abi_version: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn jiter_route_selector_abi_version() -> u32 { ROUTE_SELECTOR_ABI_VERSION }
+
+#[no_mangle]
+pub extern "C" fn jiter_route_selector_create() -> *mut JiterRouteSelectorHandle {
+    catch_unwind(AssertUnwindSafe(|| Box::into_raw(Box::new(JiterRouteSelectorHandle {
+        selector: PhysicalRouteSelector::default(),
+    })))).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jiter_route_selector_destroy(handle: *mut JiterRouteSelectorHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| { if !handle.is_null() { drop(Box::from_raw(handle)); } }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jiter_route_selector_reset(handle: *mut JiterRouteSelectorHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| { if let Some(h) = handle.as_mut() { h.selector.reset(); } }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jiter_route_selector_select(
+    handle: *mut JiterRouteSelectorHandle,
+    inputs: *const JiterPhysicalRouteInput,
+    input_count: usize,
+    profile_id: u32,
+    now_ms: i64,
+    max_metric_age_ms: i64,
+    output: *mut JiterPhysicalRouteOutput,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(state), Some(out)) = (handle.as_mut(), output.as_mut()) else { return 0; };
+        if input_count > MAX_PHYSICAL_ROUTE_CANDIDATES || (input_count > 0 && inputs.is_null()) || max_metric_age_ms < 0 {
+            return 0;
+        }
+        let candidates: Vec<PhysicalRouteCandidate> = if input_count == 0 { Vec::new() } else {
+            std::slice::from_raw_parts(inputs, input_count).iter().map(|item| PhysicalRouteCandidate {
+                route_id: item.route_id,
+                available: item.available != 0,
+                validated: item.validated != 0,
+                is_vpn: item.is_vpn != 0,
+                metrics: Some(PhysicalRouteMetrics {
+                    srtt_ms: item.srtt_ms,
+                    jitter_ms: item.jitter_ms,
+                    probe_failure_pct: item.probe_failure_pct,
+                    packet_loss_pct: if item.has_packet_loss != 0 { Some(item.packet_loss_pct) } else { None },
+                    bufferbloat_ms: if item.has_bufferbloat != 0 { Some(item.bufferbloat_ms) } else { None },
+                    bandwidth_mbps: if item.has_bandwidth != 0 { Some(item.bandwidth_mbps) } else { None },
+                    sample_count: item.sample_count,
+                    last_probe_ms: item.last_probe_ms,
+                }),
+            }).collect()
+        };
+        let decision = state.selector.select(&candidates, TrafficProfile::from_u32(profile_id), now_ms, max_metric_age_ms);
+        let selected = decision.selected_route_id;
+        let evaluation = selected.and_then(|id| decision.evaluations.iter().find(|entry| entry.route_id == id));
+        out.has_selection = u8::from(selected.is_some());
+        out.switched = u8::from(decision.switched);
+        out.reason_code = match decision.reason {
+            RouteDecisionReason::NoEligibleRoute => 0,
+            RouteDecisionReason::InitialSelection => 1,
+            RouteDecisionReason::CurrentRouteUnavailable => 2,
+            RouteDecisionReason::BetterRoute => 3,
+            RouteDecisionReason::KeepCurrent => 4,
+            RouteDecisionReason::HysteresisHold => 5,
+            RouteDecisionReason::CooldownHold => 6,
+        };
+        out.selected_route_id = selected.unwrap_or(0);
+        out.selected_cost = evaluation.map_or(-1.0, |e| e.cost);
+        out.quality_score = evaluation.map_or(-1.0, |e| e.quality_score);
+        out.confidence = evaluation.map_or(0.0, |e| e.confidence);
+        out.candidate_count = decision.evaluations.len() as u32;
+        out.abi_version = ROUTE_SELECTOR_ABI_VERSION;
+        1
+    })).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod physical_route_ffi_tests {
+    use super::*;
+    #[test]
+    fn selector_ffi_accepts_probe_data_without_faking_loss_or_bloat() {
+        unsafe {
+            let handle = jiter_route_selector_create();
+            assert!(!handle.is_null());
+            let input = JiterPhysicalRouteInput {
+                route_id: 77, available: 1, validated: 1, is_vpn: 0,
+                has_packet_loss: 0, packet_loss_pct: 0.0,
+                has_bufferbloat: 0, bufferbloat_ms: 0.0,
+                has_bandwidth: 0, bandwidth_mbps: 0.0,
+                srtt_ms: 28.0, jitter_ms: 3.0, probe_failure_pct: 4.0,
+                sample_count: 8, last_probe_ms: 1_000,
+            };
+            let mut output = JiterPhysicalRouteOutput {
+                has_selection: 0, switched: 0, reason_code: 0, selected_route_id: 0,
+                selected_cost: -1.0, quality_score: -1.0, confidence: 0.0,
+                candidate_count: 0, abi_version: 0,
+            };
+            assert_eq!(jiter_route_selector_select(handle, &input, 1, 0, 1_000, 10_000, &mut output), 1);
+            assert_eq!(output.has_selection, 1);
+            assert_eq!(output.selected_route_id, 77);
+            assert_eq!(output.abi_version, ROUTE_SELECTOR_ABI_VERSION);
+            jiter_route_selector_destroy(handle);
+        }
+    }
 }
