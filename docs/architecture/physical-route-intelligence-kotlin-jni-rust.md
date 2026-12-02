@@ -46,3 +46,20 @@ The selector reuses the established traffic-profile weights, but normalizes over
 5. Compare selector output against independently observed route RTT before any route-application work.
 
 No physical route switching is enabled in this stage.
+
+
+## Guarded physical socket binding
+
+The Rust selector is called from the GO probe loop through Kotlin -> JNI/C++ -> Rust.
+For Local Traffic Shaper mode, newly-created outbound TCP and UDP sockets are bound through
+Android's `Network.bindSocket` to the selected validated physical network after
+`VpnService.protect()`. If selection is absent, stale, or binding fails, Android's default
+network behavior is retained. Relay sockets are unchanged.
+
+UDP flows are recreated on the next packet when the selected route ID changes. Existing TCP
+flows are not migrated: changing network/IP can invalidate their connection state, so they
+may reset and applications must reconnect. This is not seamless migration of every session.
+
+Real-device validation is still required with Wi-Fi and cellular concurrently available:
+verify socket egress per interface, UDP recovery after route change, TCP reconnect behavior,
+and fallback when the selected network disappears.
