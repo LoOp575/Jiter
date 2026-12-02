@@ -85,6 +85,7 @@ class JiterVpnService : VpnService() {
     private lateinit var networkDiscovery: NetworkDiscovery
     private val physicalNetworkProbe = PhysicalNetworkProbe()
     private val physicalProbeSnapshots = ConcurrentHashMap<Long, PhysicalRouteProbeSnapshot>()
+    private val physicalProbeGeneration = AtomicLong(0L)
     private var physicalProbeJob: Job? = null
     private lateinit var appContextDetector: AppContextDetector
     private lateinit var uidFlowClassifier: UidFlowClassifier
@@ -703,8 +704,9 @@ class JiterVpnService : VpnService() {
         }
 
         physicalProbeJob?.cancel()
+        val generation = physicalProbeGeneration.incrementAndGet()
         physicalProbeJob = serviceScope.launch(Dispatchers.IO) {
-            while (isActive && isRunning) {
+            while (isActive && isRunning && generation == physicalProbeGeneration.get()) {
                 val candidates = networkDiscovery.snapshot()
                     .filter { it.isPotentialRoute }
 
@@ -720,6 +722,9 @@ class JiterVpnService : VpnService() {
                         timeoutMs = PhysicalNetworkProbe.DEFAULT_TIMEOUT_MS,
                         protectSocket = { socket -> protect(socket) },
                     )
+                    // A blocking connect may finish after cancellation. Never let an old
+                    // GO session publish into a stopped or newly restarted session.
+                    if (!isActive || !isRunning || generation != physicalProbeGeneration.get()) break
                     physicalProbeSnapshots[candidate.networkHandle] = sample
                 }
 
@@ -729,6 +734,7 @@ class JiterVpnService : VpnService() {
     }
 
     private fun stopPhysicalNetworkDiscoveryAndProbes() {
+        physicalProbeGeneration.incrementAndGet()
         physicalProbeJob?.cancel()
         physicalProbeJob = null
         try {
