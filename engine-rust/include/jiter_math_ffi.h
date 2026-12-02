@@ -96,6 +96,37 @@ uint8_t jiter_engine_step(
     JiterStepOutput* output
 );
 
+/* Physical route selector: decision-only, no route application. */
+#define JITER_ROUTE_SELECTOR_ABI_VERSION 1u
+typedef struct JiterRouteSelectorHandle JiterRouteSelectorHandle;
+typedef struct {
+    uint64_t route_id;
+    uint8_t available, validated, is_vpn, has_packet_loss;
+    double packet_loss_pct;
+    uint8_t has_bufferbloat;
+    double bufferbloat_ms;
+    uint8_t has_bandwidth;
+    double bandwidth_mbps;
+    double srtt_ms, jitter_ms;
+    double probe_failure_pct; /* TCP connect probe failures, NOT packet loss */
+    uint32_t sample_count;
+    int64_t last_probe_ms;
+} JiterPhysicalRouteInput;
+typedef struct {
+    uint8_t has_selection, switched;
+    uint32_t reason_code;
+    uint64_t selected_route_id;
+    double selected_cost, quality_score, confidence;
+    uint32_t candidate_count, abi_version;
+} JiterPhysicalRouteOutput;
+uint32_t jiter_route_selector_abi_version(void);
+JiterRouteSelectorHandle* jiter_route_selector_create(void);
+void jiter_route_selector_destroy(JiterRouteSelectorHandle* handle);
+void jiter_route_selector_reset(JiterRouteSelectorHandle* handle);
+uint8_t jiter_route_selector_select(JiterRouteSelectorHandle* handle,
+    const JiterPhysicalRouteInput* inputs, size_t input_count, uint32_t profile_id,
+    int64_t now_ms, int64_t max_metric_age_ms, JiterPhysicalRouteOutput* output);
+
 /* Stage 6: Transparent User-Space TCP Stack (smoltcp) */
 typedef struct JiterLocalTcpHandle JiterLocalTcpHandle;
 
