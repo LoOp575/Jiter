@@ -27,8 +27,12 @@ pub enum RouteHealth {
 pub struct PhysicalRouteMetrics {
     pub srtt_ms: f64,
     pub jitter_ms: f64,
-    pub loss_pct: f64,
-    pub bufferbloat_ms: f64,
+    /// TCP connect probe failures, a reachability signal, NOT packet loss.
+    pub probe_failure_pct: f64,
+    /// True packet loss, only when measured at packet level.
+    pub packet_loss_pct: Option<f64>,
+    /// Loaded-minus-idle latency, only when actively measured.
+    pub bufferbloat_ms: Option<f64>,
     pub bandwidth_mbps: Option<f64>,
     pub sample_count: u32,
     pub last_probe_ms: i64,
@@ -127,10 +131,10 @@ pub fn evaluate_physical_route(
         || !metrics.srtt_ms.is_finite()
         || !metrics.jitter_ms.is_finite()
         || metrics.jitter_ms < 0.0
-        || !metrics.loss_pct.is_finite()
-        || !(0.0..=100.0).contains(&metrics.loss_pct)
-        || !metrics.bufferbloat_ms.is_finite()
-        || metrics.bufferbloat_ms < 0.0
+        || !metrics.probe_failure_pct.is_finite()
+        || !(0.0..=100.0).contains(&metrics.probe_failure_pct)
+        || metrics.packet_loss_pct.map_or(false, |v| !v.is_finite() || !(0.0..=100.0).contains(&v))
+        || metrics.bufferbloat_ms.map_or(false, |v| !v.is_finite() || v < 0.0)
         || metrics.bandwidth_mbps.map_or(false, |v| !v.is_finite() || v < 0.0)
         || now_ms.saturating_sub(metrics.last_probe_ms) < 0
         || now_ms.saturating_sub(metrics.last_probe_ms) > max_metric_age_ms
@@ -138,21 +142,43 @@ pub fn evaluate_physical_route(
         return None;
     }
 
-    let score = evaluate_linear_cost(
-        metrics.srtt_ms,
-        metrics.jitter_ms,
-        metrics.loss_pct,
-        metrics.bufferbloat_ms,
-        metrics.bandwidth_mbps,
-        profile,
-        metrics.sample_count,
-    );
-
+    // Use the established profile weights, normalized over measured metrics only.
+    // TCP probe failures are a reliability signal, never relabeled as packet loss.
+    let weights = profile.weights();
+    let reliability = (metrics.probe_failure_pct / 10.0).clamp(0.0, 1.0);
+    let mut weighted_cost = weights.w_rtt * (metrics.srtt_ms / 200.0).clamp(0.0, 1.0)
+        + weights.w_jitter * (metrics.jitter_ms / 50.0).clamp(0.0, 1.0)
+        + weights.w_loss * reliability;
+    let mut active_weight = weights.w_rtt + weights.w_jitter + weights.w_loss;
+    if let Some(packet_loss) = metrics.packet_loss_pct {
+        weighted_cost += weights.w_loss * ((packet_loss / 10.0).clamp(0.0, 1.0) - reliability);
+    }
+    if let Some(bloat) = metrics.bufferbloat_ms {
+        weighted_cost += weights.w_bloat * (bloat / 300.0).clamp(0.0, 1.0);
+        active_weight += weights.w_bloat;
+    }
+    if let Some(bandwidth) = metrics.bandwidth_mbps {
+        weighted_cost += weights.w_bw * (1.0 - bandwidth / weights.min_bw_mbps).clamp(0.0, 1.0);
+        active_weight += weights.w_bw;
+    }
+    if active_weight <= 0.0 { return None; }
+    let cost = (weighted_cost / active_weight).clamp(0.0, 1.0);
+    let confidence = ((metrics.sample_count as f64 / 10.0).clamp(0.0, 1.0)
+        * (0.65 + 0.35 * active_weight.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+    let mut quality_score = 100.0 * (1.0 - cost);
+    if profile == TrafficProfile::Game {
+        if metrics.packet_loss_pct.map_or(false, |v| v >= 5.0) { quality_score = quality_score.min(45.0); }
+        if metrics.bufferbloat_ms.map_or(false, |v| v >= 50.0) { quality_score = quality_score.min(49.0); }
+    }
+    if profile == TrafficProfile::Streaming
+        && metrics.packet_loss_pct.map_or(false, |v| v >= 5.0) {
+        quality_score = quality_score.min(49.0);
+    }
     Some(RouteEvaluation {
         route_id: candidate.route_id,
-        cost: (1.0 - score.score_q / 100.0).clamp(0.0, 1.0),
-        quality_score: score.score_q,
-        confidence: score.confidence,
+        cost: (1.0 - quality_score / 100.0).clamp(0.0, 1.0),
+        quality_score,
+        confidence,
     })
 }
 
@@ -175,15 +201,17 @@ pub fn classify_route_health(
         || now_ms.saturating_sub(metrics.last_probe_ms) < 0
         || now_ms.saturating_sub(metrics.last_probe_ms) > max_metric_age_ms
         || !metrics.srtt_ms.is_finite()
-        || !metrics.loss_pct.is_finite()
+        || !metrics.probe_failure_pct.is_finite()
         || !metrics.jitter_ms.is_finite()
-        || !metrics.bufferbloat_ms.is_finite()
+        || metrics.packet_loss_pct.map_or(false, |v| !v.is_finite())
+        || metrics.bufferbloat_ms.map_or(false, |v| !v.is_finite())
     {
         return RouteHealth::Unknown;
     }
     // Initial operational thresholds, not universal network-quality standards.
-    if metrics.loss_pct >= 5.0
-        || metrics.bufferbloat_ms >= 50.0
+    if metrics.probe_failure_pct >= 20.0
+        || metrics.packet_loss_pct.map_or(false, |v| v >= 5.0)
+        || metrics.bufferbloat_ms.map_or(false, |v| v >= 50.0)
         || metrics.jitter_ms >= 25.0
     {
         RouteHealth::Degraded
@@ -440,8 +468,9 @@ mod tests {
             metrics: Some(PhysicalRouteMetrics {
                 srtt_ms: rtt_ms,
                 jitter_ms,
-                loss_pct,
-                bufferbloat_ms: 0.0,
+                probe_failure_pct: loss_pct,
+                packet_loss_pct: Some(loss_pct),
+                bufferbloat_ms: Some(0.0),
                 bandwidth_mbps: Some(30.0),
                 sample_count: 20,
                 last_probe_ms,
@@ -558,7 +587,7 @@ mod tests {
     fn health_classifier_distinguishes_degraded_and_down() {
         let mut route = candidate(1, 25.0, 2.0, 0.0, 1_000);
         assert_eq!(classify_route_health(&route, 1_000, 10_000), RouteHealth::Healthy);
-        route.metrics.as_mut().unwrap().loss_pct = 6.0;
+        route.metrics.as_mut().unwrap().packet_loss_pct = Some(6.0);
         assert_eq!(classify_route_health(&route, 1_000, 10_000), RouteHealth::Degraded);
         route.available = false;
         assert_eq!(classify_route_health(&route, 1_000, 10_000), RouteHealth::Down);
