@@ -93,6 +93,21 @@ object NativeEngineBridge {
         outInts: IntArray,
     ): Boolean
 
+    internal external fun nativeCreatePhysicalRouteSelector(): Long
+    internal external fun nativeDestroyPhysicalRouteSelector(handle: Long)
+    internal external fun nativeSelectPhysicalRoutes(
+        handle: Long,
+        routeIds: LongArray,
+        flags: IntArray,
+        metrics: DoubleArray,
+        sampleCounts: IntArray,
+        lastProbeMs: LongArray,
+        profileId: Int,
+        nowMs: Long,
+        maxMetricAgeMs: Long,
+        outLongs: LongArray,
+        outDoubles: DoubleArray,
+    ): Boolean
     external fun nativeConfigurePacer(handle: Long, bgPacerRatio: Double, estimatedLinkMbps: Double)
     external fun nativeClassifyIpv4Tier(rawPacket: ByteArray): Int
     external fun nativePoolStats(handle: Long, outStats: LongArray): Boolean
