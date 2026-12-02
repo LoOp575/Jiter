@@ -429,14 +429,13 @@ class JiterVpnService : VpnService() {
                         statusDetail = "Selecting best route...",
                     )
                 }
-                val bootstrapAttempt = ControlPlaneClient.bootstrapWithDiagnostics(
+                val boot = ControlPlaneClient.bootstrap(
                     baseUrl = cfg.controlPlaneUrl,
                     appKey = cfg.controlPlaneAppKey,
                     preferredRegion = "",
                     networkType = networkMonitor.getNetworkType(),
                     appVersion = BuildConfig.VERSION_NAME,
                 )
-                val boot = bootstrapAttempt.result
                 if (boot != null && boot.nodes.isNotEmpty()) {
                     for (node in boot.nodes) {
                         val candidateCfg = ControlPlaneClient.applyToConfig(cfg, node, boot.policy)
@@ -462,7 +461,7 @@ class JiterVpnService : VpnService() {
                         startupNote = "Relay nodes busy · smart local shaper active"
                     }
                 } else {
-                    relayConnectDiag = if (boot == null) bootstrapAttempt.diagnostic else "CP empty nodes"
+                    relayConnectDiag = if (boot == null) "CP timeout/unreachable" else "CP empty nodes"
                     startupNote = "Auto server standby · smart local shaper active"
                 }
             } else if (allowRelayAttempt && cfg.hasCustomRelay() && cfg.hasRelayPsk()) {

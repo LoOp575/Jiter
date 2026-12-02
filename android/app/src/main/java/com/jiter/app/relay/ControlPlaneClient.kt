@@ -8,14 +8,10 @@ import com.jiter.app.config.TunnelScope
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
-import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.net.URL
-import java.net.UnknownHostException
-import javax.net.ssl.SSLException
 
 data class BootstrapRelayNode(
     val id: String,
@@ -42,9 +38,6 @@ data class BootstrapResult(
     val source: String,
 )
 
-/** Safe for display: diagnostics must never include response bodies, URLs or credentials. */
-data class BootstrapAttempt(val result: BootstrapResult?, val diagnostic: String?)
-
 /**
  * Stage 5 Zero-Config Developer Control Plane Client.
  *
@@ -64,19 +57,9 @@ object ControlPlaneClient {
         preferredRegion: String = "",
         networkType: String = "Unknown",
         appVersion: String = "0.6.0",
-    ): BootstrapResult? = bootstrapWithDiagnostics(
-        baseUrl, appKey, preferredRegion, networkType, appVersion,
-    ).result
-
-    fun bootstrapWithDiagnostics(
-        baseUrl: String,
-        appKey: String = "",
-        preferredRegion: String = "",
-        networkType: String = "Unknown",
-        appVersion: String = "0.6.0",
-    ): BootstrapAttempt {
+    ): BootstrapResult? {
         val cleanBase = baseUrl.trim().trimEnd('/')
-        if (cleanBase.isEmpty()) return BootstrapAttempt(null, "CP URL missing")
+        if (cleanBase.isEmpty()) return null
         val endpoint = if (cleanBase.endsWith("/api/v1/session/bootstrap")) {
             cleanBase
         } else {
@@ -91,7 +74,6 @@ object ControlPlaneClient {
             append('}')
         }
 
-        var diagnostic = "CP request failed"
         for (attempt in 1..MAX_ATTEMPTS) {
             var conn: HttpURLConnection? = null
             val parsed = try {
@@ -112,47 +94,29 @@ object ControlPlaneClient {
                     writer.flush()
                 }
 
-                val status = conn.responseCode
-                if (status !in 200..299) {
-                    diagnostic = "CP HTTP $status"
+                if (conn.responseCode !in 200..299) {
                     null
                 } else {
                     val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use {
                         it.readText()
                     }
-                    parseBootstrapJson(body).also {
-                        if (it == null) diagnostic = "CP invalid response"
-                    }
+                    parseBootstrapJson(body)
                 }
-            } catch (_: SocketTimeoutException) {
-                diagnostic = "CP connection timeout"
-                null
-            } catch (_: UnknownHostException) {
-                diagnostic = "CP DNS lookup failed"
-                null
-            } catch (_: SSLException) {
-                diagnostic = "CP TLS error"
-                null
-            } catch (_: ConnectException) {
-                diagnostic = "CP connection failed"
-                null
             } catch (_: Exception) {
-                diagnostic = "CP request failed"
                 null
             } finally {
                 conn?.disconnect()
             }
-            if (parsed != null) return BootstrapAttempt(parsed, null)
+            if (parsed != null) return parsed
             if (attempt < MAX_ATTEMPTS) {
                 try {
                     Thread.sleep(250L)
                 } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return BootstrapAttempt(null, "CP request interrupted")
+                    return null
                 }
             }
         }
-        return BootstrapAttempt(null, diagnostic)
+        return null
     }
 
     internal fun parseBootstrapJson(rawJson: String): BootstrapResult? {
