@@ -53,6 +53,10 @@ class LocalTrafficShaper(
     },
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val onDownlinkActivity: ((tier: Int, bytes: Int, isUdp: Boolean) -> Unit)? = null,
+    /** Binds newly-created outbound sockets to the Rust-selected physical route when available. */
+    private val bindSelectedDatagramNetwork: (DatagramSocket) -> Boolean = { true },
+    private val bindSelectedStreamNetwork: (Socket) -> Boolean = { true },
+    private val selectedPhysicalRouteId: () -> Long? = { null },
 ) {
     private data class QueuedOutbound(
         val rawIpv4: ByteArray,
@@ -71,6 +75,7 @@ class LocalTrafficShaper(
         val srcIp: ByteArray,
         val dstIp: ByteArray,
         val channel: DatagramChannel,
+        val routeId: Long?,
         var tier: Int,
         var lastActiveMs: Long,
     )
@@ -397,7 +402,14 @@ class LocalTrafficShaper(
             dstPort = parsed.dstPort,
         )
 
+        val selectedRouteId = selectedPhysicalRouteId()
         var flow = udpFlows[key]
+        // UDP flows can be recreated safely on route changes; TCP sessions are not migrated.
+        if (flow != null && flow.routeId != selectedRouteId) {
+            closeQuietly(flow.channel)
+            udpFlows.remove(key)
+            flow = null
+        }
         if (flow == null) {
             if (udpFlows.size >= MAX_UDP_FLOWS) {
                 evictOldestUdp(udpFlows)
@@ -405,7 +417,13 @@ class LocalTrafficShaper(
             val ch = try {
                 DatagramChannel.open().apply {
                     configureBlocking(false)
-                    protectDatagram(socket())
+                    val datagramSocket = socket()
+                    if (!protectDatagram(datagramSocket)) {
+                        throw java.io.IOException("VpnService.protect rejected UDP socket")
+                    }
+                    // If the selected network vanished between selection and bind, retain the
+                    // Android default route rather than dropping traffic on a stale candidate.
+                    bindSelectedDatagramNetwork(datagramSocket)
                     connect(InetSocketAddress(InetAddress.getByAddress(parsed.dstIp), parsed.dstPort))
                 }
             } catch (_: Exception) {
@@ -416,6 +434,7 @@ class LocalTrafficShaper(
                 srcIp = parsed.srcIp,
                 dstIp = parsed.dstIp,
                 channel = ch,
+                routeId = selectedRouteId,
                 tier = tier,
                 lastActiveMs = nowMs,
             )
@@ -508,7 +527,10 @@ class LocalTrafficShaper(
                 } catch (_: Exception) {
                     // Best-effort OS socket buffer hint
                 }
-                protectStream(sock)
+                if (!protectStream(sock)) {
+                    throw java.io.IOException("VpnService.protect rejected TCP socket")
+                }
+                bindSelectedStreamNetwork(sock)
             }
         } catch (_: Exception) {
             tcpBackend.closeFlow(flowId, abort = true)
