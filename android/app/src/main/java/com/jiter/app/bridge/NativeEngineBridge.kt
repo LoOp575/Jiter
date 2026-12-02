@@ -93,9 +93,9 @@ object NativeEngineBridge {
         outInts: IntArray,
     ): Boolean
 
-    internal external fun nativeCreatePhysicalRouteSelector(): Long
-    internal external fun nativeDestroyPhysicalRouteSelector(handle: Long)
-    internal external fun nativeSelectPhysicalRoutes(
+    external fun nativeCreatePhysicalRouteSelector(): Long
+    external fun nativeDestroyPhysicalRouteSelector(handle: Long)
+    external fun nativeSelectPhysicalRoutes(
         handle: Long,
         routeIds: LongArray,
         flags: IntArray,
