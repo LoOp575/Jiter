@@ -697,9 +697,9 @@ class JiterVpnService : VpnService() {
     }
 
     /**
-     * Starts observation-only physical route sensing while GO is active.
-     * Each probe socket is protected from this VPN and bound to its own Android Network.
-     * Results are retained in memory for the next route-engine integration stage.
+     * Discovers and measures physical networks while GO is active, then feeds only the
+     * latest live inventory and fresh per-network measurements into the Rust selector.
+     * LocalTrafficShaper applies the selected Network to newly-created TCP/UDP sockets.
      */
     private fun startPhysicalNetworkDiscoveryAndProbes() {
         physicalRouteSelector?.close()
@@ -742,10 +742,21 @@ class JiterVpnService : VpnService() {
                 }
 
                 if (isActive && isRunning && generation == physicalProbeGeneration.get()) {
+                    // A network can disappear while its blocking TCP probe is in flight.
+                    // Never select from the earlier loop snapshot: refresh the inventory after
+                    // probing and require a still-registered Android Network for every route.
+                    val liveCandidates = networkDiscovery.snapshot().filter { candidate ->
+                        candidate.isPotentialRoute &&
+                            networkDiscovery.getNetwork(candidate.networkHandle) != null
+                    }
+                    val liveHandles = liveCandidates.mapTo(HashSet()) { it.networkHandle }
+                    physicalProbeSnapshots.keys.removeIf { it !in liveHandles }
+                    val liveSnapshots = physicalProbeSnapshots.filterKeys { it in liveHandles }
+
                     val profile = manualProfileOverride ?: SessionStore.snapshot.value.activeProfile
                     lastPhysicalRouteSelection = physicalRouteSelector?.select(
-                        candidates = candidates,
-                        snapshots = physicalProbeSnapshots,
+                        candidates = liveCandidates,
+                        snapshots = liveSnapshots,
                         profile = profile,
                         nowMs = SystemClock.elapsedRealtime(),
                     )
