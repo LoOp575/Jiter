@@ -780,7 +780,8 @@ class JiterVpnService : VpnService() {
             network.bindSocket(socket)
             true
         } catch (_: Exception) {
-            true
+            // The caller discards this socket and creates a fresh protected default-route socket.
+            false
         }
     }
 
@@ -794,7 +795,8 @@ class JiterVpnService : VpnService() {
             network.bindSocket(socket)
             true
         } catch (_: Exception) {
-            true
+            // The caller discards this socket and creates a fresh protected default-route socket.
+            false
         }
     }
 
