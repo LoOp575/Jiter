@@ -208,8 +208,8 @@ class JiterVpnService : VpnService() {
                     )
                 }
             },
-            bindSelectedDatagramNetwork = { socket -> bindToSelectedPhysicalNetwork(socket) },
-            bindSelectedStreamNetwork = { socket -> bindToSelectedPhysicalNetwork(socket) },
+            bindSelectedDatagramNetwork = { socket, routeId -> bindToSelectedPhysicalNetwork(socket, routeId) },
+            bindSelectedStreamNetwork = { socket, routeId -> bindToSelectedPhysicalNetwork(socket, routeId) },
             selectedPhysicalRouteId = { lastPhysicalRouteSelection?.selectedRouteId },
         )
     }
@@ -770,8 +770,8 @@ class JiterVpnService : VpnService() {
      * Bind only newly-created Local Traffic Shaper sockets. If selection is absent, stale,
      * or the platform rejects the bind, keep Android's normal default-network behavior.
      */
-    private fun bindToSelectedPhysicalNetwork(socket: java.net.Socket): Boolean {
-        val routeId = lastPhysicalRouteSelection?.selectedRouteId ?: return true
+    private fun bindToSelectedPhysicalNetwork(socket: java.net.Socket, routeId: Long?): Boolean {
+        routeId ?: return true
         val candidate = networkDiscovery.snapshot().firstOrNull {
             it.networkHandle == routeId && it.isEligibleForRouting
         } ?: return true
@@ -784,8 +784,8 @@ class JiterVpnService : VpnService() {
         }
     }
 
-    private fun bindToSelectedPhysicalNetwork(socket: java.net.DatagramSocket): Boolean {
-        val routeId = lastPhysicalRouteSelection?.selectedRouteId ?: return true
+    private fun bindToSelectedPhysicalNetwork(socket: java.net.DatagramSocket, routeId: Long?): Boolean {
+        routeId ?: return true
         val candidate = networkDiscovery.snapshot().firstOrNull {
             it.networkHandle == routeId && it.isEligibleForRouting
         } ?: return true
