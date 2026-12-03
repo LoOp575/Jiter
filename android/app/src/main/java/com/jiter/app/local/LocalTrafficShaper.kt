@@ -415,17 +415,8 @@ class LocalTrafficShaper(
                 evictOldestUdp(udpFlows)
             }
             val ch = try {
-                DatagramChannel.open().apply {
-                    configureBlocking(false)
-                    val datagramSocket = socket()
-                    if (!protectDatagram(datagramSocket)) {
-                        closeQuietly(this)
-                        throw java.io.IOException("VpnService.protect rejected UDP socket")
-                    }
-                    // If the selected network vanished between selection and bind, retain the
-                    // Android default route rather than dropping traffic on a stale candidate.
-                    bindSelectedDatagramNetwork(datagramSocket, selectedRouteId)
-                    connect(InetSocketAddress(InetAddress.getByAddress(parsed.dstIp), parsed.dstPort))
+                openProtectedDatagramChannel(selectedRouteId).also { channel ->
+                    channel.connect(InetSocketAddress(InetAddress.getByAddress(parsed.dstIp), parsed.dstPort))
                 }
             } catch (_: Exception) {
                 return
@@ -462,6 +453,75 @@ class LocalTrafficShaper(
             udpFlows.remove(key)
             closeQuietly(flow.channel)
             activeUdpCounter.set(udpFlows.size)
+        }
+    }
+
+    /**
+     * Creates a VPN-protected UDP socket and binds it to the captured physical route.
+     * If an attempted bind fails, discard that socket and create a fresh protected socket
+     * on Android's default underlying network. Never reuse a possibly half-bound socket.
+     */
+    private fun openProtectedDatagramChannel(routeId: Long?): DatagramChannel {
+        var channel = DatagramChannel.open()
+        try {
+            channel.configureBlocking(false)
+            var socket = channel.socket()
+            if (!protectDatagram(socket)) {
+                throw java.io.IOException("VpnService.protect rejected UDP socket")
+            }
+            if (routeId != null && !bindSelectedDatagramNetwork(socket, routeId)) {
+                closeQuietly(channel)
+                channel = DatagramChannel.open()
+                channel.configureBlocking(false)
+                socket = channel.socket()
+                if (!protectDatagram(socket)) {
+                    throw java.io.IOException("VpnService.protect rejected UDP fallback socket")
+                }
+            }
+            return channel
+        } catch (error: Exception) {
+            closeQuietly(channel)
+            throw error
+        }
+    }
+
+    /**
+     * TCP uses the same protected-bind-fallback sequence as UDP. The selected route is
+     * captured once per new flow; established TCP sessions are not migrated on route changes.
+     */
+    private fun openProtectedStreamChannel(routeId: Long?): SocketChannel {
+        var channel = SocketChannel.open()
+        try {
+            channel.configureBlocking(false)
+            var socket = channel.socket()
+            configureRemoteSocket(socket)
+            if (!protectStream(socket)) {
+                throw java.io.IOException("VpnService.protect rejected TCP socket")
+            }
+            if (routeId != null && !bindSelectedStreamNetwork(socket, routeId)) {
+                closeQuietly(channel)
+                channel = SocketChannel.open()
+                channel.configureBlocking(false)
+                socket = channel.socket()
+                configureRemoteSocket(socket)
+                if (!protectStream(socket)) {
+                    throw java.io.IOException("VpnService.protect rejected TCP fallback socket")
+                }
+            }
+            return channel
+        } catch (error: Exception) {
+            closeQuietly(channel)
+            throw error
+        }
+    }
+
+    private fun configureRemoteSocket(socket: Socket) {
+        socket.tcpNoDelay = true
+        try {
+            socket.receiveBufferSize = REMOTE_TCP_RCVBUF_BYTES
+            socket.sendBufferSize = REMOTE_TCP_SNDBUF_BYTES
+        } catch (_: Exception) {
+            // Best-effort OS socket buffer hint
         }
     }
 
@@ -519,22 +579,7 @@ class LocalTrafficShaper(
 
         val selectedRouteId = selectedPhysicalRouteId()
         val ch = try {
-            SocketChannel.open().apply {
-                configureBlocking(false)
-                val sock = socket()
-                sock.tcpNoDelay = true
-                try {
-                    sock.receiveBufferSize = REMOTE_TCP_RCVBUF_BYTES
-                    sock.sendBufferSize = REMOTE_TCP_SNDBUF_BYTES
-                } catch (_: Exception) {
-                    // Best-effort OS socket buffer hint
-                }
-                if (!protectStream(sock)) {
-                    closeQuietly(this)
-                    throw java.io.IOException("VpnService.protect rejected TCP socket")
-                }
-                bindSelectedStreamNetwork(sock, selectedRouteId)
-            }
+            openProtectedStreamChannel(selectedRouteId)
         } catch (_: Exception) {
             tcpBackend.closeFlow(flowId, abort = true)
             return
