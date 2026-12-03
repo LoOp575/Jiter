@@ -54,8 +54,8 @@ class LocalTrafficShaper(
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val onDownlinkActivity: ((tier: Int, bytes: Int, isUdp: Boolean) -> Unit)? = null,
     /** Binds newly-created outbound sockets to the Rust-selected physical route when available. */
-    private val bindSelectedDatagramNetwork: (DatagramSocket) -> Boolean = { true },
-    private val bindSelectedStreamNetwork: (Socket) -> Boolean = { true },
+    private val bindSelectedDatagramNetwork: (DatagramSocket, Long?) -> Boolean = { _, _ -> true },
+    private val bindSelectedStreamNetwork: (Socket, Long?) -> Boolean = { _, _ -> true },
     private val selectedPhysicalRouteId: () -> Long? = { null },
 ) {
     private data class QueuedOutbound(
@@ -424,7 +424,7 @@ class LocalTrafficShaper(
                     }
                     // If the selected network vanished between selection and bind, retain the
                     // Android default route rather than dropping traffic on a stale candidate.
-                    bindSelectedDatagramNetwork(datagramSocket)
+                    bindSelectedDatagramNetwork(datagramSocket, selectedRouteId)
                     connect(InetSocketAddress(InetAddress.getByAddress(parsed.dstIp), parsed.dstPort))
                 }
             } catch (_: Exception) {
@@ -517,6 +517,7 @@ class LocalTrafficShaper(
             return
         }
 
+        val selectedRouteId = selectedPhysicalRouteId()
         val ch = try {
             SocketChannel.open().apply {
                 configureBlocking(false)
@@ -532,7 +533,7 @@ class LocalTrafficShaper(
                     closeQuietly(this)
                     throw java.io.IOException("VpnService.protect rejected TCP socket")
                 }
-                bindSelectedStreamNetwork(sock)
+                bindSelectedStreamNetwork(sock, selectedRouteId)
             }
         } catch (_: Exception) {
             tcpBackend.closeFlow(flowId, abort = true)
