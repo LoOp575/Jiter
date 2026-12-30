@@ -115,4 +115,16 @@
     <string name="usage_access_missing">Akses Penggunaan Opsional: Nonaktif (JITER tetap otomatis deteksi Game &amp; Streaming dari paket jaringan).</string>
     <string name="usage_access_grant">Akses Penggunaan</string>
     <string name="usage_access_manage">Kelola Akses</string>
+    <string name="action_ttl65_diagnostics">Diagnostik TTL65</string>
+    <string name="dialog_ttl65_title">Konfigurasi Jaringan TTL65</string>
+    <string name="ttl65_enable">Aktifkan TTL65</string>
+    <string name="ttl65_network_status">Jaringan aktif: %1$s</string>
+    <string name="ttl65_read_only_note">Inspeksi read-only. TTL, MSS, checksum, dan field packet tidak diubah.</string>
+    <string name="ttl65_packet_hint">Packet hex IPv4/IPv6 (spasi atau titik dua diizinkan)</string>
+    <string name="ttl65_sample_ipv4">Contoh IPv4</string>
+    <string name="ttl65_sample_ipv6">Contoh IPv6</string>
+    <string name="ttl65_inspect">Inspeksi packet</string>
+    <string name="ttl65_status_skipped">SKIPPED_OFF — validasi nonaktif</string>
+    <string name="ttl65_invalid_hex">Hex packet tidak valid. Gunakan jumlah digit hex genap.</string>
+    <string name="ttl65_native_unavailable">Diagnostik native tidak tersedia: libjiter_native gagal dimuat.</string>
 </resources>

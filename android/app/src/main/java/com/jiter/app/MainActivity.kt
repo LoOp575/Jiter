@@ -46,6 +46,7 @@ import com.jiter.app.engine.SessionSnapshot
 import com.jiter.app.engine.SessionState
 import com.jiter.app.engine.TrafficProfile
 import com.jiter.app.state.SessionStore
+import com.jiter.app.ttl65.Ttl65DiagnosticDialog
 import com.jiter.app.ui.LatencyRingView
 import com.jiter.app.ui.LatencySparklineView
 import com.jiter.app.vpn.JiterVpnService
@@ -448,6 +449,7 @@ class MainActivity : AppCompatActivity() {
         val tvUsage = view.findViewById<TextView>(R.id.tvDevUsageStatus)
         val btnBackend = view.findViewById<MaterialButton>(R.id.btnDevBackendSettings)
         val btnUsage = view.findViewById<MaterialButton>(R.id.btnDevUsageSettings)
+        val btnTtl65 = view.findViewById<MaterialButton>(R.id.btnDevTtl65)
 
         devTelemetryView = tvTelemetry
         devUsageStatusView = tvUsage
@@ -482,6 +484,10 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
             }
+        }
+
+        btnTtl65.setOnClickListener {
+            Ttl65DiagnosticDialog.show(this)
         }
 
         refreshDevUsageViews()

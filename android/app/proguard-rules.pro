@@ -12,6 +12,7 @@
 -keep class com.jiter.app.local.LocalTcpNativeBridge$* { *; }
 -keep class com.jiter.app.relay.NativeAeadBridge { *; }
 -keep class com.jiter.app.relay.NativeAeadBridge$* { *; }
+-keep class com.jiter.app.ttl65.Ttl65NativeBridge { *; }
 
 # Keep custom Android Views inflated via XML layouts (LatencyRingView, LatencySparklineView)
 -keep public class com.jiter.app.ui.** {

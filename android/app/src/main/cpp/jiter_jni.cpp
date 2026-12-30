@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "jiter_packet.h"
+#include "jiter_ttl65.h"
 #include "jiter_packet_pool.hpp"
 #include "jiter_scheduler.hpp"
 
@@ -1081,6 +1082,77 @@ Java_com_jiter_app_relay_NativeAeadBridge_nativeDecryptInto(
     (void)out_off;
     return -1;
 #endif
+}
+
+/*
+ * TTL65 read-only diagnostic result layout (nine integers):
+ *   0 status, 1 IP version, 2 TTL/Hop Limit, 3 header length,
+ *   4 IP total length, 5 IP payload length, 6 TTL65 match,
+ *   7 checksum state, 8 trailing byte count.
+ */
+static jintArray ttl65_report_to_array(
+    JNIEnv* env,
+    const JiterTtl65Report* report) {
+    jint values[9];
+    jintArray result;
+
+    if (report == nullptr) {
+        return nullptr;
+    }
+
+    values[0] = static_cast<jint>(report->status);
+    values[1] = static_cast<jint>(report->ip_version);
+    values[2] = static_cast<jint>(report->ttl_or_hop_limit);
+    values[3] = static_cast<jint>(report->header_len);
+    values[4] = static_cast<jint>(report->total_len);
+    values[5] = static_cast<jint>(report->payload_len);
+    values[6] = static_cast<jint>(report->ttl65_match);
+    values[7] = static_cast<jint>(report->checksum_valid);
+    values[8] = static_cast<jint>(report->trailing_bytes);
+
+    result = env->NewIntArray(9);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetIntArrayRegion(result, 0, 9, values);
+    return result;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_jiter_app_ttl65_Ttl65NativeBridge_nativeInspect(
+    JNIEnv* env,
+    jobject thiz,
+    jbyteArray pkt,
+    jboolean enabled) {
+    JiterTtl65Report rep{};
+    (void)thiz;
+
+    if (enabled == JNI_FALSE) {
+        // Disabled mode is handled by the C validator before packet access.
+        (void)jiter_ttl65_inspect(nullptr, 0u, 0u, &rep);
+    } else if (pkt == nullptr) {
+        (void)jiter_ttl65_inspect(nullptr, 0u, 1u, &rep);
+    } else {
+        const jsize len = env->GetArrayLength(pkt);
+        if (len <= 0) {
+            (void)jiter_ttl65_inspect(nullptr, 0u, 1u, &rep);
+        } else {
+            jbyte* bytes = env->GetByteArrayElements(pkt, nullptr);
+            if (bytes == nullptr) {
+                (void)jiter_ttl65_inspect(nullptr, 0u, 1u, &rep);
+            } else {
+                (void)jiter_ttl65_inspect(
+                    reinterpret_cast<const uint8_t*>(bytes),
+                    static_cast<size_t>(len),
+                    1u,
+                    &rep);
+                // Read-only inspection: never copy the packet back to Java.
+                env->ReleaseByteArrayElements(pkt, bytes, JNI_ABORT);
+            }
+        }
+    }
+
+    return ttl65_report_to_array(env, &rep);
 }
 
 } // extern "C"
