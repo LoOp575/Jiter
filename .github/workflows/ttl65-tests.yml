@@ -1,0 +1,38 @@
+name: TTL65 read-only tests
+
+on:
+  pull_request:
+    paths:
+      - "engine-native/c/include/jiter_ttl65.h"
+      - "engine-native/c/src/jiter_ttl65.c"
+      - "engine-native/tests/**"
+      - ".github/workflows/ttl65-tests.yml"
+  push:
+    branches:
+      - main
+      - "feat/ttl65-readonly-inspector-step1"
+    paths:
+      - "engine-native/c/include/jiter_ttl65.h"
+      - "engine-native/c/src/jiter_ttl65.c"
+      - "engine-native/tests/**"
+      - ".github/workflows/ttl65-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ttl65-read-only:
+    name: Build and test TTL65 inspector
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S engine-native/tests -B build/ttl65 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build/ttl65 --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build/ttl65 --output-on-failure
