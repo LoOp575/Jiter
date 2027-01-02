@@ -14,6 +14,7 @@ set(RUST_STATIC_LIB "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${ANDROID_ABI}/libjite
 
 add_library(jiter_native SHARED
     "${NATIVE_C_DIR}/src/jiter_packet.c"
+    "${NATIVE_C_DIR}/src/jiter_ttl65.c"
     "${NATIVE_CPP_DIR}/src/jiter_scheduler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/jiter_jni.cpp"
 )

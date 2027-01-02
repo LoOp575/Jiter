@@ -115,4 +115,16 @@
     <string name="usage_access_missing">Optional Usage Access: Off (JITER still detects Games &amp; Streaming automatically from live packets).</string>
     <string name="usage_access_grant">Usage Access</string>
     <string name="usage_access_manage">Manage Access</string>
+    <string name="action_ttl65_diagnostics">TTL65 Diagnostics</string>
+    <string name="dialog_ttl65_title">TTL65 Network Configuration</string>
+    <string name="ttl65_enable">Enable TTL65</string>
+    <string name="ttl65_network_status">Active network: %1$s</string>
+    <string name="ttl65_read_only_note">Read-only inspection. No TTL, MSS, checksum, or packet field is modified.</string>
+    <string name="ttl65_packet_hint">IPv4/IPv6 packet hex (spaces or colons allowed)</string>
+    <string name="ttl65_sample_ipv4">IPv4 sample</string>
+    <string name="ttl65_sample_ipv6">IPv6 sample</string>
+    <string name="ttl65_inspect">Inspect packet</string>
+    <string name="ttl65_status_skipped">SKIPPED_OFF — validation disabled</string>
+    <string name="ttl65_invalid_hex">Invalid packet hex. Enter an even number of hexadecimal digits.</string>
+    <string name="ttl65_native_unavailable">Native diagnostics unavailable: libjiter_native could not be loaded.</string>
 </resources>
